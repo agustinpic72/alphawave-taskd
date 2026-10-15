@@ -46,7 +46,7 @@ class RenamedDoneTrelloClient:
     async def get_comment_actions(self, card_id):
         return []
 
-    async def create_card(self, list_id, title, description=None, due_at=None):
+    async def create_card(self, list_id, title, description=None, due_at=None, *, member_id):
         return {"id": "new", "name": title, "idList": list_id}
 
     async def move_card(self, card_id, target_list_id):

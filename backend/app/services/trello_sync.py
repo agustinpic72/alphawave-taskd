@@ -146,6 +146,23 @@ def _task_kind(state: str, assigned: bool, mention: dict[str, Any] | None) -> st
     return None
 
 
+def register_created_card(
+    db: Session, board: TrelloBoardConfig, card: dict[str, Any], *,
+    state: str, list_id: str, list_name: str, user_id: str,
+) -> Task:
+    """Persist the confirmed creation immediately; later syncs reuse its source ID."""
+    if not card.get("id"):
+        raise ValueError("Trello respondió sin el ID de la tarjeta creada.")
+    _upsert_task(
+        db, board, {**card, "idList": list_id}, {"name": list_name, "state": state},
+        state, "perpetual" if state == "perpetual" else "normal", [], None, user_id,
+    )
+    if state == "completed":
+        _complete_existing(db, card, user_id=user_id)
+    db.commit()
+    return _existing_task(db, card["id"], user_id=user_id)
+
+
 def _upsert_task(
     db: Session,
     board: TrelloBoardConfig,

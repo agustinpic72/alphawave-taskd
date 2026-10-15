@@ -326,7 +326,10 @@ def save_trello_manual_credentials(payload: dict = Body(...), db: Session = Depe
         raise HTTPException(status_code=400, detail="api_key y token son requeridos.")
     if not secret_store.is_secret_store_available():
         raise HTTPException(status_code=400, detail="Falta ALPHAWAVE_SECRET_ENCRYPTION_KEY para guardar credenciales por usuario.")
-    integrations.store_trello_credentials(db, user_id=ctx.user_id, api_key=api_key, token=token)
+    integrations.store_trello_credentials(
+        db, user_id=ctx.user_id, api_key=api_key, token=token,
+        member_id=str(payload["member_id"] or "").strip() if "member_id" in payload else None,
+    )
     return integrations.trello_status_for_user(db, ctx.user_id)
 
 

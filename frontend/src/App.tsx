@@ -1,3 +1,4 @@
+import { TrelloBoardFilter } from "./components/TrelloBoardFilter";
 import {
   closestCenter,
   DndContext,
@@ -194,6 +195,7 @@ type WeekendModeContext = {
   nextActiveDay: string | null;
 };
 type TrelloBoardSummary = {
+  boardId: string;
   alias: string;
   name: string;
   enabled: boolean;
@@ -427,6 +429,7 @@ export function App() {
   const [selectedTrashIds, setSelectedTrashIds] = useState<string[]>([]);
   const [trashConfirmAction, setTrashConfirmAction] = useState<TrashConfirmAction | null>(null);
   const [query, setQuery] = useState("");
+  const [selectedBoardId, setSelectedBoardId] = useState<string | null>(null);
   const [settingsScrollTarget, setSettingsScrollTarget] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [busy, setBusy] = useState(false);
@@ -435,6 +438,20 @@ export function App() {
   const isSuggestingDetails = suggestingDetailsTaskId !== null;
   const weekendMode = useMemo(() => buildWeekendMode(appSettings?.settings), [appSettings]);
   const configuredTrelloBoards = useMemo(() => trelloBoardsFromSettings(appSettings?.settings), [appSettings]);
+  const filterBoards = useMemo(() => {
+    const seen = new Set<string>();
+    return configuredTrelloBoards.filter((board) => {
+      if (!board.enabled || !board.boardId || seen.has(board.boardId)) return false;
+      seen.add(board.boardId);
+      return true;
+    }).map((board) => ({ id: board.boardId, label: board.alias, name: board.name }));
+  }, [configuredTrelloBoards]);
+  const activeBoardId = filterBoards.some((board) => board.id === selectedBoardId) ? selectedBoardId : null;
+  useEffect(() => {
+    if (appSettings && selectedBoardId && !filterBoards.some((board) => board.id === selectedBoardId)) {
+      setSelectedBoardId(null);
+    }
+  }, [appSettings, filterBoards, selectedBoardId]);
   const trelloScopeSet = useMemo(() => new Set(configuredTrelloBoards.filter((board) => board.enabled).map((board) => board.alias)), [configuredTrelloBoards]);
   const availableTaskScopes = useMemo(
     () => availableScopesFromSettings(appSettings?.available_scopes),
@@ -656,7 +673,10 @@ export function App() {
     () => new Set(incompleteDetailsFilter?.tasks.map((task) => task.id) ?? []),
     [incompleteDetailsFilter],
   );
-  const visibleTasks = incompleteDetailsFilter ? tasks.filter((task) => incompleteFilterIds.has(task.id)) : tasks;
+  const visibleTasks = tasks.filter((task) =>
+    (!incompleteDetailsFilter || incompleteFilterIds.has(task.id)) &&
+    (!activeBoardId || (task.source_type === "trello" && Boolean(task.source_id) && task.trello_board_id === activeBoardId)),
+  );
   const attentionTasks = visibleTasks.filter((task) => task.task_kind === "attention");
   const inboxTasks = visibleTasks.filter((task) => task.scope === "Inbox" && task.task_kind !== "attention");
   const normalTasks = visibleTasks.filter((task) => task.scope !== "Inbox" && task.task_kind !== "attention");
@@ -1341,7 +1361,7 @@ export function App() {
           </button>
           {view !== "settings" ? (
             <div className="topbar-actions">
-              <div className="searchbox">
+              {view !== "todo" ? <div className="searchbox">
                 <Search size={17} aria-hidden="true" />
                 <input
                   name="task-search"
@@ -1351,7 +1371,7 @@ export function App() {
                   placeholder="Buscar…"
                   aria-label="Buscar tareas"
                 />
-              </div>
+              </div> : null}
               {weekendMode.active ? <WeekendModeBadge onConfigure={openWeekendSettings} /> : null}
               <button
                 className="secondary-action subtle"
@@ -1412,6 +1432,24 @@ export function App() {
 
         {view === "todo" ? (
           <>
+            <div className="todo-filter-bar">
+              <div className="todo-filter-bar__controls">
+                <div className="searchbox">
+                  <Search size={17} aria-hidden="true" />
+                  <input name="task-search" autoComplete="off" value={query}
+                    onChange={(event) => setQuery(event.target.value)} placeholder="Buscar…" aria-label="Buscar tareas" />
+                </div>
+                <TrelloBoardFilter boards={filterBoards} value={activeBoardId} onChange={setSelectedBoardId} />
+              </div>
+            </div>
+            {!visibleTasks.length && (activeBoardId || query.trim()) ? (
+              <div className="task-filter-empty" role="status">
+                <p>{activeBoardId
+                  ? query.trim() ? "No hay tareas vinculadas a este tablero que coincidan con la búsqueda." : "No hay tareas vinculadas a este tablero."
+                  : "No hay tareas que coincidan con la búsqueda."}</p>
+                <button type="button" className="secondary-action" onClick={() => { setSelectedBoardId(null); setQuery(""); }}>Limpiar filtros</button>
+              </div>
+            ) : null}
             {incompleteDetailsFilter ? (
               <div className="active-task-filter" role="status" data-testid="incomplete-details-filter">
                 <ListFilter size={17} aria-hidden="true" />
@@ -1462,7 +1500,7 @@ export function App() {
               </TaskSection>
             ) : null}
 
-            <TaskSection
+            {!inboxTasks.length && (activeBoardId || query.trim()) ? null : <TaskSection
               title="Inbox"
               meta={
                 inboxTasks.length
@@ -1496,9 +1534,9 @@ export function App() {
                   />
                 </SortableContext>
               </DndContext>
-            </TaskSection>
+            </TaskSection>}
 
-            <TaskSection title="Tareas">
+            {!normalTasks.length && (activeBoardId || query.trim()) ? null : <TaskSection title="Tareas">
               <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
                 <SortableContext items={tasks.map((task) => task.id)} strategy={verticalListSortingStrategy}>
                   <TaskList
@@ -1514,7 +1552,7 @@ export function App() {
                   />
                 </SortableContext>
               </DndContext>
-            </TaskSection>
+            </TaskSection>}
           </>
         ) : null}
 
@@ -4533,6 +4571,7 @@ function trelloBoardsFromSettings(settings: Record<string, any> | undefined | nu
   if (!boards || typeof boards !== "object") return [];
   const parsed = Object.entries(boards)
     .map(([key, board]: [string, any]) => ({
+      boardId: String(board?.board_id ?? "").trim(),
       alias: String(board?.alias || key).trim(),
       name: String(board?.name || board?.alias || key).trim(),
       enabled: board?.enabled !== false,

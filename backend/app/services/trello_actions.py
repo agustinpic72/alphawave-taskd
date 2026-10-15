@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.models.confirmations import PendingConfirmation
 from app.models.tasks import Task, TaskEvent
+from app.services import auth as auth_service
 from app.services import confirmations
 from app.services import integrations
 from app.services import settings_service
@@ -22,7 +23,7 @@ from app.services.trello_config import (
     trello_credentials_ready,
     workflow_state_for_role_or_key,
 )
-from app.services.trello_sync import run_trello_sync
+from app.services.trello_sync import register_created_card, run_trello_sync
 
 
 TRELLO_ACTION_TYPES = {
@@ -47,7 +48,7 @@ class TrelloWriteClient(Protocol):
     async def get_cards(self, board_id: str) -> list[dict[str, Any]]: ...
     async def get_checklists(self, card_id: str) -> list[dict[str, Any]]: ...
     async def get_comment_actions(self, card_id: str) -> list[dict[str, Any]]: ...
-    async def create_card(self, list_id: str, title: str, description: str | None = None, due_at: str | None = None) -> dict[str, Any]: ...
+    async def create_card(self, list_id: str, title: str, description: str | None = None, due_at: str | None = None, *, member_id: str) -> dict[str, Any]: ...
     async def move_card(self, card_id: str, target_list_id: str) -> dict[str, Any]: ...
     async def rename_card(self, card_id: str, new_title: str) -> dict[str, Any]: ...
     async def update_due(self, card_id: str, due_at: str | None) -> dict[str, Any]: ...
@@ -66,6 +67,8 @@ def propose_create_card(
     user_message_id: int | None = None,
     user_id: str | None = None,
 ) -> PendingConfirmation:
+    user_id = user_id or auth_service.single_owner_user_id(db)
+    member_id = _creation_member_id(db, user_id)
     board, state, display_list = _resolve_board_and_state(db, board_alias, list_name or "pending", user_id=user_id)
     payload = {
         "board_alias": board.alias,
@@ -76,8 +79,9 @@ def propose_create_card(
         "title": title.strip(),
         "description": description,
         "due_at": due_at,
+        "member_id": member_id,
     }
-    summary = f"Crear card en {board.alias}: {title.strip()}"
+    summary = f"Crear card en {board.alias}: {title.strip()} · Asignada a tu miembro de Trello ({member_id})"
     return _create(db, source=source, chat_id=chat_id, user_message_id=user_message_id, action_type="trello_create_card", payload=payload, summary=summary, user_id=user_id)
 
 
@@ -144,6 +148,7 @@ def propose_create_card_for_task(
 ) -> PendingConfirmation:
     _ensure_task_owner(db, task)
     _ensure_linkable_local_task(db, task, target_state)
+    member_id = _creation_member_id(db, task.user_id)
     board = _board_for_linkable_scope(db, task.scope, user_id=task.user_id)
     list_name = _list_name_for_state(db, board, target_state, user_id=task.user_id)
     payload = {
@@ -151,6 +156,7 @@ def propose_create_card_for_task(
         "owner_id": task.user_id,
         "task_updated_at": task.updated_at,
         "task_status": task.status,
+        "member_id": member_id,
         "task_source_type": task.source_type,
         "task_scope": task.scope,
         "task_title": task.title,
@@ -167,7 +173,7 @@ def propose_create_card_for_task(
         chat_id=None,
         action_type="trello_link_task_card",
         payload=payload,
-        summary=f'Crear card Trello para "{task.title}"',
+        summary=f'Crear card Trello para "{task.title}" · Asignada a tu miembro de Trello ({member_id})',
         user_id=task.user_id,
     )
 
@@ -206,6 +212,11 @@ async def execute_confirmation(db: Session, confirmation: PendingConfirmation, c
             return f"Listo. Marqué localmente: {task.title}"
 
         _validate_writes_enabled(db, user_id=confirmation.user_id)
+        member_id = None
+        if confirmation.action_type in {"trello_create_card", "trello_link_task_card"}:
+            member_id = _creation_member_id(db, confirmation.user_id)
+            if payload.get("member_id") != member_id:
+                raise ValueError("Cambió o falta el miembro asignado; prepará una nueva confirmación.")
         credentials = integrations.get_trello_credentials_for_user(db, confirmation.user_id)
         if not credentials:
             raise ValueError("Faltan credenciales o board IDs de Trello.")
@@ -214,11 +225,15 @@ async def execute_confirmation(db: Session, confirmation: PendingConfirmation, c
             board = _board(db, payload["board_alias"], user_id=confirmation.user_id)
             _validate_board_snapshot(db, board, payload, "list_state", "list_id", confirmation.user_id)
             list_id = await _resolve_list_id(db, trello, board, payload["list_state"], user_id=confirmation.user_id)
-            card = await trello.create_card(list_id, payload["title"], payload.get("description"), payload.get("due_at"))
-            _event(db, None, "trello_card_created", {"confirmation_id": confirmation.id, "card_id": card.get("id"), "board": board.alias})
-            await run_trello_sync(db, trello, user_id=confirmation.user_id)
+            card = await trello.create_card(list_id, payload["title"], payload.get("description"), payload.get("due_at"), member_id=member_id)
+            task = register_created_card(
+                db, board, {"name": payload["title"], "due": payload.get("due_at"), **card},
+                state=payload["list_state"], list_id=list_id, list_name=payload["list_name"],
+                user_id=confirmation.user_id,
+            )
+            _event(db, task.id, "trello_card_created", {"confirmation_id": confirmation.id, "card_id": card.get("id"), "board": board.alias})
             confirmations.confirm(db, confirmation)
-            _audit(db, confirmation, "executed", remote=True)
+            _audit(db, confirmation, "executed", task_id=task.id, remote=True)
             return f'Listo. Creé la card en Trello: {payload["title"]}'
 
         if confirmation.action_type == "trello_link_task_card":
@@ -227,7 +242,7 @@ async def execute_confirmation(db: Session, confirmation: PendingConfirmation, c
             board = _board_for_linkable_scope(db, task.scope, user_id=confirmation.user_id)
             _validate_board_snapshot(db, board, payload, "target_state", "target_list_id", confirmation.user_id)
             list_id = await _resolve_list_id(db, trello, board, payload["target_state"], user_id=confirmation.user_id)
-            card = await trello.create_card(list_id, task.title, None, task.due_at)
+            card = await trello.create_card(list_id, task.title, None, task.due_at, member_id=member_id)
             _link_created_card(db, task, board, payload, list_id, card)
             confirmations.confirm(db, confirmation)
             _audit(db, confirmation, "executed", task_id=task.id, remote=True)
@@ -318,6 +333,13 @@ def _create(
     return confirmation
 
 
+def _creation_member_id(db: Session, user_id: str | None) -> str:
+    member_id = integrations.trello_member_id_for_user(db, user_id)
+    if not member_id:
+        raise ValueError("Falta configurar el miembro de Trello de este usuario para asignar la tarjeta. Configurá member_id en su integración Trello (TRELLO_MEMBER_ID para el propietario local).")
+    return member_id
+
+
 def _validate_writes_enabled(db: Session, user_id: str | None = None) -> None:
     if not settings.trello_enabled:
         raise ValueError("Trello no está habilitado. Revisá TRELLO_ENABLED.")
@@ -325,6 +347,7 @@ def _validate_writes_enabled(db: Session, user_id: str | None = None) -> None:
     trello_write_preference = bool((advanced.get("editable") or {}).get("trello_write_enabled"))
     if not trello_write_preference:
         raise ValueError("Trello write está deshabilitado. Revisá Configuración > Avanzado.")
+    _creation_member_id(db, user_id)
     if not trello_credentials_ready(db, user_id=user_id) or not trello_boards_ready(db, user_id=user_id):
         raise ValueError("Trello write está habilitado pero faltan credenciales o board IDs.")
 

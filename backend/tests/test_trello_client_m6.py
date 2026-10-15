@@ -1,5 +1,7 @@
 import asyncio
 
+import pytest
+
 from app.services.trello_client import TrelloApiClient
 
 
@@ -40,7 +42,7 @@ def test_trello_client_write_methods_call_expected_endpoints(monkeypatch):
     monkeypatch.setattr("app.services.trello_client.httpx.AsyncClient", FakeAsyncClient)
     client = TrelloApiClient("key", "token")
 
-    asyncio.run(client.create_card("list-1", "Título", "desc", "2026-07-03T09:00:00+02:00"))
+    asyncio.run(client.create_card("list-1", "Título", "desc", "2026-07-03T09:00:00+02:00", member_id="member-1"))
     asyncio.run(client.move_card("card-1", "list-2"))
     asyncio.run(client.rename_card("card-1", "Nuevo"))
     asyncio.run(client.update_due("card-1", None))
@@ -52,6 +54,7 @@ def test_trello_client_write_methods_call_expected_endpoints(monkeypatch):
             "key": "key",
             "token": "token",
             "idList": "list-1",
+            "idMembers": "member-1",
             "name": "Título",
             "desc": "desc",
             "due": "2026-07-03T09:00:00+02:00",
@@ -61,3 +64,11 @@ def test_trello_client_write_methods_call_expected_endpoints(monkeypatch):
     assert FakeAsyncClient.calls[1][2]["idList"] == "list-2"
     assert FakeAsyncClient.calls[2][2]["name"] == "Nuevo"
     assert FakeAsyncClient.calls[3][2]["due"] == ""
+
+
+def test_create_card_rejects_missing_assignee_without_http_request(monkeypatch):
+    FakeAsyncClient.calls = []
+    monkeypatch.setattr("app.services.trello_client.httpx.AsyncClient", FakeAsyncClient)
+    with pytest.raises(ValueError, match="miembro"):
+        asyncio.run(TrelloApiClient("key", "token").create_card("list", "Title", member_id="  "))
+    assert FakeAsyncClient.calls == []

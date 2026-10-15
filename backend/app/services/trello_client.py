@@ -59,8 +59,11 @@ class TrelloApiClient:
     async def get_comment_actions(self, card_id: str) -> list[dict[str, Any]]:
         return await self._get(f"/cards/{card_id}/actions", {"filter": "commentCard", "limit": 50})
 
-    async def create_card(self, list_id: str, title: str, description: str | None = None, due_at: str | None = None) -> dict[str, Any]:
-        params = {"idList": list_id, "name": title}
+    async def create_card(self, list_id: str, title: str, description: str | None = None, due_at: str | None = None, *, member_id: str) -> dict[str, Any]:
+        member_id = member_id.strip()
+        if not member_id:
+            raise ValueError("Falta configurar el miembro de Trello para asignar la tarjeta.")
+        params = {"idList": list_id, "name": title, "idMembers": member_id}
         if description:
             params["desc"] = description
         if due_at:

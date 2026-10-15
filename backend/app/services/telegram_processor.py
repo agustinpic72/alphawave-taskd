@@ -422,6 +422,7 @@ async def _execute_command(
             title=command.payload["title"],
             source="telegram",
             chat_id=chat_id,
+            user_id=_telegram_user_id(db, chat_id),
         )
         reply = await _format_trello_confirmation_or_done(db, confirmation)
         await messenger.send_message(chat_id, reply)
@@ -1273,6 +1274,7 @@ def _format_confirmation(confirmation: PendingConfirmation) -> str:
                 f"Board: {payload['board_alias']}",
                 f"Lista: {payload['list_name']}",
                 f"Título: {payload['title']}",
+                f"Asignada a tu miembro de Trello: {payload.get('member_id') or 'sin configurar; prepará una nueva confirmación'}",
             ]
         )
     elif confirmation.action_type in ("trello_move_card", "trello_complete_transition"):

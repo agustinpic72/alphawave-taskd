@@ -185,6 +185,12 @@ La guía completa está en [docs/live-manual-checklist.md](live-manual-checklist
 
 ## Trello Read-Only Smoke
 
+Las tarjetas nuevas se asignan al `member_id` de la integración Trello del usuario que confirma la acción. El propietario local puede seguir usando `TRELLO_MEMBER_ID`; otros usuarios no heredan esa identidad. `POST /api/integrations/trello/manual-credentials` acepta `member_id` junto con `api_key` y `token`, y conserva la identidad existente si se omite el campo. Un `member_id` vacío bloquea la creación con un error explícito.
+
+La confirmación muestra el miembro asignado y vuelve a validar la identidad antes de crear. Si cambió, o la confirmación antigua no contiene asignación, hay que preparar una nueva propuesta. Al crear, TaskD guarda inmediatamente el vínculo con el ID de la tarjeta; las siguientes sincronizaciones reutilizan esa tarea. La importación sigue limitada a tarjetas asignadas o con menciones y no reasigna tarjetas históricas.
+
+En TODO, los filtros usan los tableros habilitados y configurados del usuario. Hasta cuatro tableros se muestran como botones cuando hay espacio; en pantallas pequeñas o con más tableros se usa un desplegable con búsqueda. El filtro combina la búsqueda de texto con el vínculo real de Trello (`source_type`, `source_id`, `trello_board_id`), y “Todos” incluye tareas locales. Si desaparece el tablero elegido, la selección vuelve a “Todos”.
+
 Con la app local levantada y credenciales Trello en `.env`:
 
 ```bash
