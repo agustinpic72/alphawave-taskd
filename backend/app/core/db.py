@@ -32,7 +32,7 @@ class Base(DeclarativeBase):
 
 
 def init_db() -> None:
-    from app.models import app_state, auth, briefing, confirmations, integrations, jobs, reminders, settings, tasks, telegram, trello
+    from app.models import agent, app_state, auth, briefing, confirmations, integrations, jobs, reminders, settings, tasks, telegram, trello
 
     Base.metadata.create_all(bind=engine)
     ensure_schema()

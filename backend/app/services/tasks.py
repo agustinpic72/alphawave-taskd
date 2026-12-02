@@ -2,9 +2,10 @@ import json
 import hashlib
 from uuid import uuid4
 
-from sqlalchemy import Select, func, select
+from sqlalchemy import Select, case, delete, func, select, update
 from sqlalchemy.orm import Session
 
+from app.models.agent import AgentEvent, AgentOperation, AgentTask
 from app.models.tasks import DeletedExternalRef, Task, TaskEvent
 from app.schemas.tasks import BulkTaskCreate, TaskCreate, TaskUpdate
 from app.services import settings_service
@@ -134,6 +135,27 @@ def create_task(db: Session, payload: TaskCreate, *, user_id: str | None = None)
     return task
 
 
+def add_agent_work_task(db: Session, *, title: str, scope: str, user_id: str, now: str) -> Task:
+    task = Task(
+        id=str(uuid4()),
+        user_id=user_id,
+        title=title,
+        status="active",
+        task_kind="normal",
+        source_type="local",
+        scope=scope,
+        manual_order=_next_order(db, user_id=user_id),
+        first_seen_at=now,
+        last_touched_at=now,
+        created_at=now,
+        updated_at=now,
+    )
+    db.add(task)
+    _event(db, task.id, "created", {"title": title, "scope": scope, "source": "agent"}, user_id=user_id)
+    db.flush()
+    return task
+
+
 def bulk_create_tasks(db: Session, payload: BulkTaskCreate, *, user_id: str | None = None) -> list[Task]:
     lines = [line.strip().removeprefix("-").strip() for line in payload.text.splitlines()]
     titles = [line for line in lines if line]
@@ -145,6 +167,25 @@ def bulk_create_tasks(db: Session, payload: BulkTaskCreate, *, user_id: str | No
 
 def update_task(db: Session, task: Task, payload: TaskUpdate, *, preserve_trello_manual_fields: bool = False) -> Task:
     changes = payload.model_dump(exclude_unset=True)
+    if preserve_trello_manual_fields and changes.get("priority_label") is not None:
+        mark_trello_overrides(task, {"priority_label"})
+    apply_task_update(db, task, changes, now=utc_now_iso())
+    db.commit()
+    db.refresh(task)
+    return task
+
+
+def mark_trello_overrides(task: Task, fields: set[str]) -> None:
+    if task.source_type != "trello" or not fields:
+        return
+    metadata = _metadata(task.metadata_json)
+    overrides = set(metadata.get("manual_detail_overrides") or [])
+    metadata["manual_detail_overrides"] = sorted(overrides | fields)
+    task.metadata_json = json.dumps(metadata, ensure_ascii=False)
+
+
+def apply_task_update(db: Session, task: Task, changes: dict, *, now: str) -> None:
+    changes = changes.copy()
     old_title = task.title
     old_scope = task.scope
     notes_changed = "notes" in changes
@@ -152,19 +193,9 @@ def update_task(db: Session, task: Task, payload: TaskUpdate, *, preserve_trello
         metadata = _metadata(task.metadata_json)
         metadata["notes"] = changes.pop("notes") or ""
         task.metadata_json = json.dumps(metadata, ensure_ascii=False)
-    if (
-        preserve_trello_manual_fields
-        and task.source_type == "trello"
-        and changes.get("priority_label") is not None
-    ):
-        metadata = _metadata(task.metadata_json)
-        overrides = set(metadata.get("manual_detail_overrides") or [])
-        overrides.add("priority_label")
-        metadata["manual_detail_overrides"] = sorted(overrides)
-        task.metadata_json = json.dumps(metadata, ensure_ascii=False)
     for field, value in changes.items():
         setattr(task, field, value)
-    task.updated_at = utc_now_iso()
+    task.updated_at = now
     task.last_touched_at = task.updated_at
     if "title" in changes and changes["title"] != old_title:
         _event(db, task.id, "renamed", {"from": old_title, "to": changes["title"]}, user_id=task.user_id)
@@ -187,9 +218,6 @@ def update_task(db: Session, task: Task, payload: TaskUpdate, *, preserve_trello
         _event(db, task.id, "snoozed", {"snoozed_until": changes["snoozed_until"]}, user_id=task.user_id)
     if notes_changed:
         _event(db, task.id, "corrected", {"field": "notes", "value": _metadata(task.metadata_json).get("notes", "")}, user_id=task.user_id)
-    db.commit()
-    db.refresh(task)
-    return task
 
 
 def _metadata(raw: str | None) -> dict:
@@ -218,14 +246,19 @@ def snooze_task(db: Session, task: Task, snoozed_until: str, *, reason: str | No
 
 def complete_task(db: Session, task: Task) -> Task:
     now = utc_now_iso()
+    mark_task_completed(db, task, now=now)
+    _reset_agent_claim(db, task.id, execution_state="done", next_step=None, blocker=None)
+    db.commit()
+    db.refresh(task)
+    return task
+
+
+def mark_task_completed(db: Session, task: Task, *, now: str) -> None:
     task.status = "completed"
     task.completed_at = now
     task.updated_at = now
     task.last_touched_at = now
     _event(db, task.id, "completed", user_id=task.user_id)
-    db.commit()
-    db.refresh(task)
-    return task
 
 
 def is_trello_linked_task(task: Task) -> bool:
@@ -233,15 +266,19 @@ def is_trello_linked_task(task: Task) -> bool:
 
 
 def soft_delete_task(db: Session, task: Task) -> Task:
-    now = utc_now_iso()
+    mark_task_deleted(db, task, now=utc_now_iso())
+    _reset_agent_claim(db, task.id)
+    db.commit()
+    db.refresh(task)
+    return task
+
+
+def mark_task_deleted(db: Session, task: Task, *, now: str) -> None:
     task.status = "deleted"
     task.deleted_at = now
     task.updated_at = now
     task.last_touched_at = now
     _event(db, task.id, "deleted", user_id=task.user_id)
-    db.commit()
-    db.refresh(task)
-    return task
 
 
 def restore_task(db: Session, task: Task) -> Task:
@@ -253,6 +290,7 @@ def restore_task(db: Session, task: Task) -> Task:
     task.last_touched_at = now
     task.manual_order = _next_order(db, user_id=task.user_id)
     _event(db, task.id, "restored", user_id=task.user_id)
+    _restore_agent_work(db, task.id)
     db.commit()
     db.refresh(task)
     return task
@@ -272,8 +310,35 @@ def restore_tasks(db: Session, task_ids: list[str], *, user_id: str | None = Non
         task.last_touched_at = now
         task.manual_order = next_order + index
         _event(db, task.id, "restored", user_id=task.user_id)
+        _restore_agent_work(db, task.id)
     db.commit()
     return len(tasks)
+
+
+def _reset_agent_claim(db: Session, task_id: str, **fields) -> None:
+    db.execute(
+        update(AgentTask)
+        .where(AgentTask.task_id == task_id)
+        .values(
+            claim_client_id=None,
+            claim_thread_id=None,
+            lease_expires_at=None,
+            lease_seconds=None,
+            revision=AgentTask.revision + 1,
+            **fields,
+        )
+    )
+
+
+def _restore_agent_work(db: Session, task_id: str) -> None:
+    _reset_agent_claim(
+        db,
+        task_id,
+        execution_state=case(
+            (AgentTask.execution_state.in_(("done", "in_progress", "cancelled")), "ready"),
+            else_=AgentTask.execution_state,
+        ),
+    )
 
 
 def permanent_delete_task(db: Session, task: Task) -> int:
@@ -348,6 +413,13 @@ def _permanent_delete(db: Session, task: Task) -> None:
         {"title": task.title, "source_type": task.source_type, "source_id": task.source_id},
         user_id=task.user_id,
     )
+    db.execute(
+        update(AgentOperation)
+        .where(AgentOperation.task_id == task.id)
+        .values(task_id=None, response=None)
+    )
+    db.execute(delete(AgentEvent).where(AgentEvent.task_id == task.id))
+    db.execute(delete(AgentTask).where(AgentTask.task_id == task.id))
     db.delete(task)
 
 

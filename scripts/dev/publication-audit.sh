@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-ROOT_DIR="${PUBLICATION_AUDIT_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="${PUBLICATION_AUDIT_ROOT:-$(cd "$SCRIPT_DIR/../.." && pwd)}"
 cd "$ROOT_DIR"
 
 failures=0
@@ -62,147 +63,13 @@ if [[ -z "$private_terms_file" ]]; then
   warn "No private taxonomy file configured; CI validates this scanner with synthetic fixtures."
 elif [[ ! -f "$private_terms_file" ]]; then
   fail "Configured private taxonomy file is unavailable."
-elif PUBLICATION_AUDIT_PRIVATE_TERMS_FILE="$private_terms_file" python3 - <<'PY'
-from __future__ import annotations
-
-import base64
-import gzip
-import json
-import os
-from pathlib import Path
-import subprocess
-import sys
-import zlib
-
-
-def configured_terms() -> list[tuple[bytes, bool]]:
-    source = Path(os.environ["PUBLICATION_AUDIT_PRIVATE_TERMS_FILE"])
-    terms: list[tuple[bytes, bool]] = []
-    for raw_line in source.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        is_alias = line.startswith("alias:")
-        value = line.removeprefix("alias:").strip()
-        if value:
-            terms.append((value.encode("utf-8"), is_alias))
-    return terms
-
-
-def encoded_variants(term: bytes) -> dict[str, bytes]:
-    escaped = b"".join(f"\\x{byte:02x}".encode("ascii") for byte in term)
-    percent = b"".join(f"%{byte:02X}".encode("ascii") for byte in term)
-    encoded = base64.b64encode(term)
-    return {
-        "literal": term,
-        "hex": term.hex().encode("ascii"),
-        "base64": encoded,
-        "base64-unpadded": encoded.rstrip(b"="),
-        "escaped-byte": escaped,
-        "percent-encoded": percent,
-    }
-
-
-def decompressed_payloads(data: bytes) -> list[tuple[str, bytes]]:
-    payloads: list[tuple[str, bytes]] = []
-    for label, decoder in (("gzip", gzip.decompress), ("zlib", zlib.decompress)):
-        try:
-            payloads.append((label, decoder(data)))
-        except (OSError, EOFError, zlib.error):
-            continue
-    return payloads
-
-
-def remove_lockfile_integrity_values(path: Path, data: bytes) -> bytes:
-    if path.name != "package-lock.json":
-        return data
-    try:
-        document = json.loads(data)
-    except (UnicodeDecodeError, json.JSONDecodeError):
-        return data
-
-    def sanitize(value: object) -> object:
-        if isinstance(value, dict):
-            return {key: sanitize(item) for key, item in value.items() if key != "integrity"}
-        if isinstance(value, list):
-            return [sanitize(item) for item in value]
-        return value
-
-    return json.dumps(sanitize(document), sort_keys=True).encode("utf-8")
-
-
-terms = configured_terms()
-if not terms:
-    print("Private taxonomy configuration is empty.", file=sys.stderr)
-    sys.exit(2)
-
-tracked = subprocess.run(
-    ["git", "ls-files", "-z"],
-    check=True,
-    capture_output=True,
-).stdout.split(b"\0")
-matches: set[str] = set()
-
-
-def contains_variant(payload: bytes, variant: bytes, *, is_alias: bool, case_sensitive: bool) -> bool:
-    haystack = payload if case_sensitive else payload.lower()
-    needle = variant if case_sensitive else variant.lower()
-    start = 0
-    while True:
-        index = haystack.find(needle, start)
-        if index < 0:
-            return False
-        if not is_alias:
-            return True
-        before = haystack[index - 1] if index > 0 else None
-        after_index = index + len(needle)
-        after = haystack[after_index] if after_index < len(haystack) else None
-        before_is_token = before is not None and (chr(before).isalnum() or before == ord("_"))
-        after_is_token = after is not None and (chr(after).isalnum() or after == ord("_"))
-        if not before_is_token and not after_is_token:
-            return True
-        start = index + 1
-
-
-for raw_name in tracked:
-    if not raw_name:
-        continue
-    path = Path(os.fsdecode(raw_name))
-    if not path.is_file():
-        continue
-    try:
-        data = path.read_bytes()
-    except OSError:
-        continue
-    data = remove_lockfile_integrity_values(path, data)
-    payloads = [("raw", data), *decompressed_payloads(data)]
-    for container, payload in payloads:
-        for term, is_alias in terms:
-            if is_alias:
-                try:
-                    payload.decode("utf-8")
-                except UnicodeDecodeError:
-                    continue
-            for encoding, variant in encoded_variants(term).items():
-                if variant and contains_variant(
-                    payload,
-                    variant,
-                    is_alias=is_alias,
-                    case_sensitive=encoding.startswith("base64"),
-                ):
-                    matches.add(f"{container}/{encoding}")
-
-if matches:
-    for match_type in sorted(matches):
-        print(f"Forbidden taxonomy detected ({match_type}); values and paths withheld.")
-    sys.exit(1)
-PY
+elif PUBLICATION_AUDIT_PRIVATE_TERMS_FILE="$private_terms_file" python3 "$SCRIPT_DIR/publication_taxonomy.py"
 then
   pass "Configured private taxonomy and reversible variants were not detected."
 else
   taxonomy_status=$?
   if [[ "$taxonomy_status" -eq 2 ]]; then
-    fail "Private taxonomy configuration is empty."
+    fail "Private taxonomy scan could not complete."
   else
     fail "Private taxonomy or a reversible encoded/compressed variant was detected."
   fi

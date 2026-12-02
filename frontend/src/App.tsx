@@ -1,3 +1,5 @@
+import { AgentWorkView } from "./components/AgentWorkView";
+import { TrelloBoardFilter } from "./components/TrelloBoardFilter";
 import {
   closestCenter,
   DndContext,
@@ -38,7 +40,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { FormEvent, type KeyboardEvent, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { FormEvent, type KeyboardEvent, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   bulkCreateTasks,
   bulkCancelConfirmations,
@@ -155,7 +157,7 @@ import { TimezoneCombobox, formatTimezoneLabel } from "./components/TimezoneComb
 import { OpenAIModelCombobox } from "./components/OpenAIModelCombobox";
 import { TimeField } from "./components/TimeField";
 
-type View = "todo" | "today" | "now" | "completed" | "trash" | "reminders" | "confirmations" | "briefing" | "settings";
+type View = "todo" | "today" | "now" | "agents" | "completed" | "trash" | "reminders" | "confirmations" | "briefing" | "settings";
 type ToastKind = "success" | "info" | "warning" | "error" | "loading";
 type ToastMessage = {
   id: string;
@@ -194,6 +196,7 @@ type WeekendModeContext = {
   nextActiveDay: string | null;
 };
 type TrelloBoardSummary = {
+  boardId: string;
   alias: string;
   name: string;
   enabled: boolean;
@@ -372,6 +375,19 @@ function LoginScreen({
   );
 }
 
+const taskRefreshInterval = 30_000;
+const taskViews: View[] = ["todo", "today", "now", "completed", "trash"];
+
+function fetchTaskSnapshot(query: string, signal?: AbortSignal) {
+  return Promise.all([
+    fetchTasks("active", query, "", signal),
+    fetchTasks("completed", query, "", signal),
+    fetchTasks("deleted", query, "", signal),
+    fetchTodayPlan(signal),
+    fetchNowPlan(signal),
+  ]);
+}
+
 export function App() {
   const [authSession, setAuthSession] = useState<AuthSession | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
@@ -427,14 +443,39 @@ export function App() {
   const [selectedTrashIds, setSelectedTrashIds] = useState<string[]>([]);
   const [trashConfirmAction, setTrashConfirmAction] = useState<TrashConfirmAction | null>(null);
   const [query, setQuery] = useState("");
+  const [selectedBoardId, setSelectedBoardId] = useState<string | null>(null);
   const [settingsScrollTarget, setSettingsScrollTarget] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const deferredQuery = useDeferredValue(query);
+  const latestTaskQuery = useRef(deferredQuery);
+  const foregroundLoad = useRef(0);
+  const taskLoadVersion = useRef(0);
+  const backgroundTaskLoad = useRef<AbortController | null>(null);
+  const [detailEditing, setDetailEditing] = useState(false);
+  const [detailSaves, setDetailSaves] = useState(0);
+  const [draggingTasks, setDraggingTasks] = useState(false);
+  const pauseTaskRefresh = busy || detailEditing || detailSaves > 0 || (view === "todo" && draggingTasks) || trashSelectionMode || !!trashConfirmAction
+    || taskCreateOpen || inboxTriageOpen || bulkSuggestionsOpen || !!manualDetailQueue || !!sortProposal
+    || !!trelloChoiceTask || !!trelloRestoreTask || !!detailSuggestions || suggestingDetailsTaskId !== null;
   const isSuggestingDetails = suggestingDetailsTaskId !== null;
   const weekendMode = useMemo(() => buildWeekendMode(appSettings?.settings), [appSettings]);
   const configuredTrelloBoards = useMemo(() => trelloBoardsFromSettings(appSettings?.settings), [appSettings]);
+  const filterBoards = useMemo(() => {
+    const seen = new Set<string>();
+    return configuredTrelloBoards.filter((board) => {
+      if (!board.enabled || !board.boardId || seen.has(board.boardId)) return false;
+      seen.add(board.boardId);
+      return true;
+    }).map((board) => ({ id: board.boardId, label: board.alias, name: board.name }));
+  }, [configuredTrelloBoards]);
+  const activeBoardId = filterBoards.some((board) => board.id === selectedBoardId) ? selectedBoardId : null;
+  useEffect(() => {
+    if (appSettings && selectedBoardId && !filterBoards.some((board) => board.id === selectedBoardId)) {
+      setSelectedBoardId(null);
+    }
+  }, [appSettings, filterBoards, selectedBoardId]);
   const trelloScopeSet = useMemo(() => new Set(configuredTrelloBoards.filter((board) => board.enabled).map((board) => board.alias)), [configuredTrelloBoards]);
   const availableTaskScopes = useMemo(
     () => availableScopesFromSettings(appSettings?.available_scopes),
@@ -459,45 +500,91 @@ export function App() {
     return () => window.removeEventListener("alphawave-auth-expired", refreshAuth);
   }, []);
 
-  const loadAll = useCallback(async () => {
-    if (!appUnlocked) return;
-    setError(null);
-    const [
-      activeResponse,
-      completedResponse,
-      trashResponse,
-      reminderResponse,
-      confirmationResponse,
-      briefingStatusResponse,
-      briefingRunsResponse,
-      todayResponse,
-      nowResponse,
-    ] = await Promise.all([
-      fetchTasks("active", deferredQuery),
-      fetchTasks("completed", deferredQuery),
-      fetchTasks("deleted", deferredQuery),
-      fetchReminders(),
-      fetchConfirmations(),
-      fetchBriefingStatus(),
-      fetchBriefingRuns(),
-      fetchTodayPlan(),
-      fetchNowPlan(),
-    ]);
+  const cancelBackgroundTaskLoad = useCallback(() => {
+    backgroundTaskLoad.current?.abort();
+    backgroundTaskLoad.current = null;
+  }, []);
+
+  useLayoutEffect(() => {
+    latestTaskQuery.current = deferredQuery;
+    return cancelBackgroundTaskLoad;
+  }, [appUnlocked, cancelBackgroundTaskLoad, deferredQuery, pauseTaskRefresh, view]);
+
+  const applyTaskSnapshot = useCallback((snapshot: Awaited<ReturnType<typeof fetchTaskSnapshot>>) => {
+    const [activeResponse, completedResponse, trashResponse, todayResponse, nowResponse] = snapshot;
     setTasks(activeResponse.tasks);
     setCompleted(completedResponse.tasks);
     setTrash(trashResponse.tasks);
-    setReminders(reminderResponse.reminders);
-    setConfirmations(confirmationResponse.confirmations);
-    setBriefingStatus(briefingStatusResponse);
-    setBriefingRuns(briefingRunsResponse.runs);
     setTodayPlan(todayResponse);
     setNowPlan(nowResponse);
-  }, [appUnlocked, deferredQuery]);
+  }, []);
+
+  const loadAll = useCallback(async () => {
+    if (!appUnlocked) return;
+    cancelBackgroundTaskLoad();
+    const version = ++taskLoadVersion.current;
+    const taskQuery = latestTaskQuery.current;
+    foregroundLoad.current = version;
+    setError(null);
+    try {
+      const [snapshot, reminderResponse, confirmationResponse, briefingStatusResponse, briefingRunsResponse] = await Promise.all([
+        fetchTaskSnapshot(taskQuery),
+        fetchReminders(),
+        fetchConfirmations(),
+        fetchBriefingStatus(),
+        fetchBriefingRuns(),
+      ]);
+      if (version !== taskLoadVersion.current || taskQuery !== latestTaskQuery.current) return;
+      applyTaskSnapshot(snapshot);
+      setReminders(reminderResponse.reminders);
+      setConfirmations(confirmationResponse.confirmations);
+      setBriefingStatus(briefingStatusResponse);
+      setBriefingRuns(briefingRunsResponse.runs);
+    } catch (nextError) {
+      if (version === taskLoadVersion.current && taskQuery === latestTaskQuery.current) throw nextError;
+    } finally {
+      if (foregroundLoad.current === version) foregroundLoad.current = 0;
+    }
+  }, [appUnlocked, applyTaskSnapshot, cancelBackgroundTaskLoad]);
 
   useEffect(() => {
     if (!appUnlocked || authLoading) return;
     loadAll().catch((nextError: unknown) => setError(readError(nextError)));
-  }, [appUnlocked, authLoading, loadAll]);
+  }, [appUnlocked, authLoading, deferredQuery, loadAll]);
+
+  useEffect(() => {
+    if (!appUnlocked || authLoading || pauseTaskRefresh || !taskViews.includes(view)) return;
+    async function refreshTasks() {
+      if (document.hidden || backgroundTaskLoad.current || foregroundLoad.current) return;
+      const controller = new AbortController();
+      backgroundTaskLoad.current = controller;
+      try {
+        const snapshot = await fetchTaskSnapshot(deferredQuery, controller.signal);
+        if (!controller.signal.aborted) applyTaskSnapshot(snapshot);
+      } catch {
+        // Keep the last snapshot on a background failure and retry on the next trigger.
+        controller.abort();
+      } finally {
+        if (backgroundTaskLoad.current === controller) backgroundTaskLoad.current = null;
+      }
+    }
+
+    void refreshTasks();
+    const interval = window.setInterval(refreshTasks, taskRefreshInterval);
+    document.addEventListener("visibilitychange", refreshTasks);
+    window.addEventListener("focus", refreshTasks);
+    return () => {
+      cancelBackgroundTaskLoad();
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", refreshTasks);
+      window.removeEventListener("focus", refreshTasks);
+    };
+  }, [appUnlocked, applyTaskSnapshot, authLoading, cancelBackgroundTaskLoad, deferredQuery, pauseTaskRefresh, view]);
+
+  const handleDetailEditingChange = useCallback((editing: boolean) => {
+    if (editing) cancelBackgroundTaskLoad();
+    setDetailEditing(editing);
+  }, [cancelBackgroundTaskLoad]);
 
   useEffect(() => {
     if (!appUnlocked || authLoading || appSettings) return;
@@ -656,7 +743,10 @@ export function App() {
     () => new Set(incompleteDetailsFilter?.tasks.map((task) => task.id) ?? []),
     [incompleteDetailsFilter],
   );
-  const visibleTasks = incompleteDetailsFilter ? tasks.filter((task) => incompleteFilterIds.has(task.id)) : tasks;
+  const visibleTasks = tasks.filter((task) =>
+    (!incompleteDetailsFilter || incompleteFilterIds.has(task.id)) &&
+    (!activeBoardId || (task.source_type === "trello" && Boolean(task.source_id) && task.trello_board_id === activeBoardId)),
+  );
   const attentionTasks = visibleTasks.filter((task) => task.task_kind === "attention");
   const inboxTasks = visibleTasks.filter((task) => task.scope === "Inbox" && task.task_kind !== "attention");
   const normalTasks = visibleTasks.filter((task) => task.scope !== "Inbox" && task.task_kind !== "attention");
@@ -674,6 +764,7 @@ export function App() {
   }, [trash]);
 
   useEffect(() => {
+    if (view !== "todo") setDraggingTasks(false);
     if (view !== "trash") {
       setTrashSelectionMode(false);
       setSelectedTrashIds([]);
@@ -698,6 +789,7 @@ export function App() {
   }, []);
 
   async function run(action: () => Promise<void>) {
+    cancelBackgroundTaskLoad();
     setBusy(true);
     setError(null);
     try {
@@ -1256,12 +1348,19 @@ export function App() {
     });
   }
 
+  function handleDragStart() {
+    cancelBackgroundTaskLoad();
+    setDraggingTasks(true);
+  }
+
   function handleDragEnd(event: DragEndEvent) {
+    setDraggingTasks(false);
     const { active, over } = event;
     if (!over || active.id === over.id) return;
     const oldIndex = tasks.findIndex((task) => task.id === active.id);
     const newIndex = tasks.findIndex((task) => task.id === over.id);
     const nextTasks = arrayMove(tasks, oldIndex, newIndex);
+    ++taskLoadVersion.current;
     setTasks(nextTasks);
     run(async () => {
       await reorderTasks(nextTasks.map((task) => task.id));
@@ -1275,7 +1374,8 @@ export function App() {
       coordinateGetter: sortableKeyboardCoordinates,
     }),
   );
-  const shellClassName = ["app-shell", view === "settings" ? "settings-shell" : "", weekendMode.active ? "app-weekend-mode" : ""]
+  const agentsView = view === "agents";
+  const shellClassName = ["app-shell", view === "settings" ? "settings-shell" : "", agentsView ? "agents-shell" : "", weekendMode.active ? "app-weekend-mode" : ""]
     .filter(Boolean)
     .join(" ");
   const showWeekendBanner = weekendMode.active && weekendBannerViews.includes(view);
@@ -1293,6 +1393,8 @@ export function App() {
   }
 
   async function handleLogout() {
+    cancelBackgroundTaskLoad();
+    ++taskLoadVersion.current;
     await logout().catch(() => undefined);
     const session = await fetchAuthSession();
     setAuthSession(session);
@@ -1339,9 +1441,9 @@ export function App() {
               <h1>TODO</h1>
             </div>
           </button>
-          {view !== "settings" ? (
+          {view !== "settings" && !agentsView ? (
             <div className="topbar-actions">
-              <div className="searchbox">
+              {view !== "todo" ? <div className="searchbox">
                 <Search size={17} aria-hidden="true" />
                 <input
                   name="task-search"
@@ -1351,7 +1453,7 @@ export function App() {
                   placeholder="Buscar…"
                   aria-label="Buscar tareas"
                 />
-              </div>
+              </div> : null}
               {weekendMode.active ? <WeekendModeBadge onConfigure={openWeekendSettings} /> : null}
               <button
                 className="secondary-action subtle"
@@ -1396,7 +1498,10 @@ export function App() {
         {view !== "settings" ? (
           <PrimaryNav
             view={view}
-            onChange={setView}
+            onChange={(nextView) => {
+              if (nextView === "agents") setSelectedId(null);
+              setView(nextView);
+            }}
             todoCount={tasks.length}
             todayCount={todayCount}
             nowCount={nowCount}
@@ -1410,8 +1515,28 @@ export function App() {
         ) : null}
         {showWeekendBanner ? <WeekendModeBanner weekendMode={weekendMode} onConfigure={openWeekendSettings} /> : null}
 
+        {agentsView ? <AgentWorkView /> : null}
+
         {view === "todo" ? (
           <>
+            <div className="todo-filter-bar">
+              <div className="todo-filter-bar__controls">
+                <div className="searchbox">
+                  <Search size={17} aria-hidden="true" />
+                  <input name="task-search" autoComplete="off" value={query}
+                    onChange={(event) => setQuery(event.target.value)} placeholder="Buscar…" aria-label="Buscar tareas" />
+                </div>
+                <TrelloBoardFilter boards={filterBoards} value={activeBoardId} onChange={setSelectedBoardId} />
+              </div>
+            </div>
+            {!visibleTasks.length && (activeBoardId || query.trim()) ? (
+              <div className="task-filter-empty" role="status">
+                <p>{activeBoardId
+                  ? query.trim() ? "No hay tareas vinculadas a este tablero que coincidan con la búsqueda." : "No hay tareas vinculadas a este tablero."
+                  : "No hay tareas que coincidan con la búsqueda."}</p>
+                <button type="button" className="secondary-action" onClick={() => { setSelectedBoardId(null); setQuery(""); }}>Limpiar filtros</button>
+              </div>
+            ) : null}
             {incompleteDetailsFilter ? (
               <div className="active-task-filter" role="status" data-testid="incomplete-details-filter">
                 <ListFilter size={17} aria-hidden="true" />
@@ -1462,7 +1587,7 @@ export function App() {
               </TaskSection>
             ) : null}
 
-            <TaskSection
+            {!inboxTasks.length && (activeBoardId || query.trim()) ? null : <TaskSection
               title="Inbox"
               meta={
                 inboxTasks.length
@@ -1481,7 +1606,8 @@ export function App() {
                 </button>
               }
             >
-              <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
+              <DndContext sensors={sensors} collisionDetection={closestCenter}
+                onDragStart={handleDragStart} onDragCancel={() => setDraggingTasks(false)} onDragEnd={handleDragEnd}>
                 <SortableContext items={tasks.map((task) => task.id)} strategy={verticalListSortingStrategy}>
                   <TaskList
                     tasks={inboxTasks}
@@ -1496,10 +1622,11 @@ export function App() {
                   />
                 </SortableContext>
               </DndContext>
-            </TaskSection>
+            </TaskSection>}
 
-            <TaskSection title="Tareas">
-              <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
+            {!normalTasks.length && (activeBoardId || query.trim()) ? null : <TaskSection title="Tareas">
+              <DndContext sensors={sensors} collisionDetection={closestCenter}
+                onDragStart={handleDragStart} onDragCancel={() => setDraggingTasks(false)} onDragEnd={handleDragEnd}>
                 <SortableContext items={tasks.map((task) => task.id)} strategy={verticalListSortingStrategy}>
                   <TaskList
                     tasks={normalTasks}
@@ -1514,7 +1641,7 @@ export function App() {
                   />
                 </SortableContext>
               </DndContext>
-            </TaskSection>
+            </TaskSection>}
           </>
         ) : null}
 
@@ -1726,16 +1853,23 @@ export function App() {
         ) : null}
       </section>
 
-        {view !== "settings" ? (
+        {view !== "settings" && !agentsView ? (
         <DetailPanel
           task={selectedTask}
           priorityExplanation={selectedTask ? priorityExplanationByTaskId.get(selectedTask.id) ?? null : null}
           onClose={() => setSelectedId(null)}
+          onEditingChange={handleDetailEditingChange}
           onSave={async (task, patch, reason) => {
-            const updated = await patchTask(task.id, patch);
-            replaceTaskInState(updated);
-            if (reason === "manual") showTransientFeedback("Tarea guardada");
-            await loadAll();
+            cancelBackgroundTaskLoad();
+            setDetailSaves((current) => current + 1);
+            try {
+              const updated = await patchTask(task.id, patch);
+              replaceTaskInState(updated);
+              if (reason === "manual") showTransientFeedback("Tarea guardada");
+              await loadAll();
+            } finally {
+              setDetailSaves((current) => current - 1);
+            }
           }}
           onSaveError={(message) => showTransientFeedback(message, "error")}
           onTrelloMove={proposeMove}
@@ -4533,6 +4667,7 @@ function trelloBoardsFromSettings(settings: Record<string, any> | undefined | nu
   if (!boards || typeof boards !== "object") return [];
   const parsed = Object.entries(boards)
     .map(([key, board]: [string, any]) => ({
+      boardId: String(board?.board_id ?? "").trim(),
       alias: String(board?.alias || key).trim(),
       name: String(board?.name || board?.alias || key).trim(),
       enabled: board?.enabled !== false,
@@ -5735,6 +5870,7 @@ function PrimaryNav({
       <PrimaryNavButton active={view === "todo"} onClick={() => onChange("todo")} label="TODO" count={todoCount} />
       <PrimaryNavButton active={view === "today"} onClick={() => onChange("today")} label="Hoy" count={todayCount} />
       <PrimaryNavButton active={view === "now"} onClick={() => onChange("now")} label="Ahora" count={nowCount} />
+      <PrimaryNavButton active={view === "agents"} onClick={() => onChange("agents")} label="Agentes" />
     </nav>
   );
 }
@@ -5748,12 +5884,12 @@ function PrimaryNavButton({
   active: boolean;
   onClick: () => void;
   label: string;
-  count: number;
+  count?: number;
 }) {
   return (
-    <button className={active ? "primary-tab active" : "primary-tab"} onClick={onClick} type="button">
+    <button className={active ? "primary-tab active" : "primary-tab"} onClick={onClick} type="button" aria-current={active ? "page" : undefined}>
       <span>{label}</span>
-      <strong>{count}</strong>
+      {count === undefined ? null : <strong>{count}</strong>}
     </button>
   );
 }
@@ -6610,6 +6746,7 @@ function DetailPanel({
   trelloLinkInfo,
   linkingTrelloTaskId,
   onClose,
+  onEditingChange,
   onSave,
   onSaveError,
   onTrelloMove,
@@ -6630,6 +6767,7 @@ function DetailPanel({
   trelloLinkInfo: TrelloTaskLinkInfo;
   linkingTrelloTaskId: string | null;
   onClose: () => void;
+  onEditingChange: (editing: boolean) => void;
   onSave: (task: Task, patch: Parameters<typeof patchTask>[1], reason: "auto" | "manual") => Promise<void>;
   onSaveError: (message: string) => void;
   onTrelloMove: (task: Task, targetState: string) => void;
@@ -6674,6 +6812,12 @@ function DetailPanel({
   }, [task?.id]);
 
   const dirty = useMemo(() => !sameDraft(draft, baseline), [baseline, draft]);
+  const editing = Boolean(task) && (dirty || saveStatus === "saving");
+  useLayoutEffect(() => {
+    onEditingChange(editing);
+    return () => onEditingChange(false);
+  }, [editing, onEditingChange]);
+
   const taskDraftKey = task ? JSON.stringify(draftFromTask(task)) : "";
 
   useEffect(() => {

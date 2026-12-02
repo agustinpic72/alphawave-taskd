@@ -325,7 +325,7 @@ def unlink_telegram(db: Session, *, user_id: str) -> None:
     db.commit()
 
 
-def store_trello_credentials(db: Session, *, user_id: str, api_key: str, token: str) -> None:
+def store_trello_credentials(db: Session, *, user_id: str, api_key: str, token: str, member_id: str | None = None) -> None:
     if not secret_store.is_secret_store_available():
         raise secret_store.SecretStoreUnavailable("Falta ALPHAWAVE_SECRET_ENCRYPTION_KEY.")
     secret_store.store_integration_secret(
@@ -344,6 +344,8 @@ def store_trello_credentials(db: Session, *, user_id: str, api_key: str, token: 
     )
     row = get_user_integration(db, user_id, PROVIDER_TRELLO)
     config = _loads(row.config_json) if row else _disabled_trello_config()
+    if member_id is not None:
+        config["member_id"] = member_id.strip()
     config["status"] = STATUS_ACTIVE
     config["credentials_source"] = CREDENTIALS_USER_ENCRYPTED
     set_user_integration(
@@ -368,6 +370,17 @@ def revoke_trello_credentials(db: Session, *, user_id: str) -> None:
         db.commit()
 
 
+def trello_member_id_for_user(db: Session, user_id: str | None) -> str:
+    row = get_user_integration(db, user_id, PROVIDER_TRELLO) if user_id else None
+    config = _loads(row.config_json) if row else {}
+    if "member_id" in config:
+        return str(config["member_id"] or "").strip()
+    # Legacy instance identity belongs only to the initial owner.
+    if user_id is None or user_can_use_instance_integration(db, user_id):
+        return settings.trello_member_id.strip()
+    return ""
+
+
 def get_trello_credentials_for_user(db: Session, user_id: str | None) -> TrelloCredentials | None:
     if user_id and secret_store.is_secret_store_available() and _has_user_trello_credentials(db, user_id):
         try:
@@ -376,13 +389,14 @@ def get_trello_credentials_for_user(db: Session, user_id: str | None) -> TrelloC
         except secret_store.SecretDecryptionError:
             return None
         if api_key and token:
-            return TrelloCredentials(api_key=api_key, token=token, member_id=settings.trello_member_id, source=CREDENTIALS_USER_ENCRYPTED)
+            return TrelloCredentials(api_key=api_key, token=token, member_id=trello_member_id_for_user(db, user_id), source=CREDENTIALS_USER_ENCRYPTED)
     if user_id is None or user_can_use_instance_integration(db, user_id):
-        if settings.trello_api_key and settings.trello_token and settings.trello_member_id:
+        member_id = trello_member_id_for_user(db, user_id)
+        if settings.trello_api_key and settings.trello_token and member_id:
             return TrelloCredentials(
                 api_key=settings.trello_api_key,
                 token=settings.trello_token,
-                member_id=settings.trello_member_id,
+                member_id=member_id,
                 source=CREDENTIALS_INSTANCE_ENV,
             )
     return None
@@ -409,7 +423,7 @@ def trello_status_for_user(db: Session, user_id: str) -> dict[str, Any]:
         and settings.trello_token
     )
     credentials_present = bool(api_hint and token_hint) or legacy or instance_credentials_present
-    member_id_configured = bool(settings.trello_member_id)
+    member_id_configured = bool(trello_member_id_for_user(db, user_id))
     if api_hint and token_hint and member_id_configured:
         status = "configured"
         source = CREDENTIALS_USER_ENCRYPTED

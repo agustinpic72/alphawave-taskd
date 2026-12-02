@@ -9,11 +9,12 @@ from sqlalchemy import desc, func, select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.models.agent import AgentTask
 from app.models.tasks import DeletedExternalRef, Task, TaskEvent
 from app.models.trello import TrelloSyncRun
 from app.schemas.trello import TrelloStatus, TrelloSyncSummary
 from app.services.time import utc_now_iso
-from app.services import integrations
+from app.services import agent_work, integrations
 from app.services import settings_service
 from app.services.trello_client import TrelloApiClient
 from app.services.trello_config import (
@@ -73,6 +74,7 @@ async def _run_trello_sync_for_users(db: Session, client: TrelloClient | None = 
                 summary.ignored += board_summary.ignored
         return _finish_run(db, run, summary)
     except Exception as exc:  # noqa: BLE001 - Trello must not break the backend.
+        db.rollback()
         logger.exception("trello sync failed")
         summary.status = "error"
         summary.error = str(exc)
@@ -103,6 +105,7 @@ async def _sync_board(db: Session, client: TrelloClient, board: TrelloBoardConfi
         for item in lists
     }
     cards = await client.get_cards(board.board_id)
+    updates = []
     for card in cards:
         summary.cards_seen += 1
         if _is_tombstoned(db, "trello", card["id"]):
@@ -111,7 +114,7 @@ async def _sync_board(db: Session, client: TrelloClient, board: TrelloBoardConfi
         list_info = list_meta.get(card.get("idList"), {"name": None, "state": None})
         state = list_info.get("state")
         if state == "completed":
-            summary.tasks_completed += _complete_existing(db, card, user_id=user_id)
+            updates.append((card, list_info, state, None, [], None))
             continue
         if state == "ignored" or state is None or card.get("closed"):
             summary.ignored += 1
@@ -125,6 +128,18 @@ async def _sync_board(db: Session, client: TrelloClient, board: TrelloBoardConfi
             summary.ignored += 1
             continue
 
+        updates.append((card, list_info, state, task_kind, checklists, mention))
+
+    # Fetch Trello data before locking so agent writes never wait on network I/O.
+    if updates:
+        agent_work.lock_writes(db, user_id)
+    for card, list_info, state, task_kind, checklists, mention in updates:
+        if _is_tombstoned(db, "trello", card["id"]):
+            summary.ignored += 1
+            continue
+        if task_kind is None:
+            summary.tasks_completed += _complete_existing(db, card, user_id=user_id)
+            continue
         created = _upsert_task(db, board, card, list_info, state, task_kind, checklists, mention, user_id=user_id)
         if created:
             summary.tasks_created += 1
@@ -144,6 +159,24 @@ def _task_kind(state: str, assigned: bool, mention: dict[str, Any] | None) -> st
     if not assigned and mention and state in ACTIONABLE_WORKFLOW_ROLES:
         return "attention"
     return None
+
+
+def register_created_card(
+    db: Session, board: TrelloBoardConfig, card: dict[str, Any], *,
+    state: str, list_id: str, list_name: str, user_id: str,
+) -> Task:
+    """Persist the confirmed creation immediately; later syncs reuse its source ID."""
+    if not card.get("id"):
+        raise ValueError("Trello respondió sin el ID de la tarjeta creada.")
+    agent_work.lock_writes(db, user_id)
+    _upsert_task(
+        db, board, {**card, "idList": list_id}, {"name": list_name, "state": state},
+        state, "perpetual" if state == "perpetual" else "normal", [], None, user_id,
+    )
+    if state == "completed":
+        _complete_existing(db, card, user_id=user_id)
+    db.commit()
+    return _existing_task(db, card["id"], user_id=user_id)
 
 
 def _upsert_task(
@@ -180,7 +213,7 @@ def _upsert_task(
         _event(db, task.id, "created", {"source": "trello_sync", "card_id": card["id"]})
     elif task.status == "deleted":
         return False
-    elif task.status == "completed":
+    elif task.status == "completed" and not _agent_work_done(db, task.id):
         _event(db, task.id, "restored", {"source": "trello_sync", "card_id": card["id"]})
         task.status = "active"
         task.completed_at = None
@@ -195,12 +228,15 @@ def _upsert_task(
         "checklists": _checklist_metadata(checklists),
     }
 
-    task.title = card["name"]
+    manual_overrides = set(metadata.get("manual_detail_overrides") or [])
+    if "title" not in manual_overrides:
+        task.title = card["name"]
     task.task_kind = task_kind
     task.source_type = "trello"
     task.source_id = card["id"]
     task.source_url = card.get("shortUrl") or card.get("url")
-    task.scope = board.alias
+    if "scope" not in manual_overrides:
+        task.scope = board.alias
     task.origin_label = board.alias
     task.trello_board_id = board.board_id
     task.trello_board_name = board.name
@@ -209,7 +245,6 @@ def _upsert_task(
     task.trello_state = state
     task.checklist_done = checklist_done
     task.checklist_total = checklist_total
-    manual_overrides = set(metadata.get("manual_detail_overrides") or [])
     if "priority_label" not in manual_overrides:
         task.priority_label = _priority_label(card)
     task.due_at = card.get("due")
@@ -221,6 +256,11 @@ def _upsert_task(
     return created
 
 
+def _agent_work_done(db: Session, task_id: str) -> bool:
+    work = db.get(AgentTask, task_id)
+    return work is not None and work.execution_state == "done"
+
+
 def _complete_existing(db: Session, card: dict[str, Any], *, user_id: str) -> int:
     task = _existing_task(db, card["id"], user_id=user_id)
     if not task or task.status == "deleted":
@@ -228,6 +268,10 @@ def _complete_existing(db: Session, card: dict[str, Any], *, user_id: str) -> in
     task.trello_state = "completed"
     task.trello_list_id = card.get("idList")
     task.last_trello_activity_at = card.get("dateLastActivity")
+    work = db.get(AgentTask, task.id)
+    if work is not None and work.execution_state != "done":
+        agent_work.mark_external_completion(work)
+        work.revision += 1
     if task.status == "completed":
         return 0
     now = utc_now_iso()

@@ -24,7 +24,7 @@ class StrictTrelloClient:
         assert board_id == "alpha-board"
         return self.lists
 
-    async def create_card(self, list_id, title, description=None, due_at=None):
+    async def create_card(self, list_id, title, description=None, due_at=None, *, member_id):
         self.mutations.append(("create_card", list_id, title, description, due_at))
         return {"id": "card-new", "idList": list_id, "shortUrl": "https://trello.test/c/card-new"}
 

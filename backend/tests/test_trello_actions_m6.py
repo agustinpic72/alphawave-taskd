@@ -39,7 +39,7 @@ class FakeWriteClient:
     async def get_comment_actions(self, card_id):
         return []
 
-    async def create_card(self, list_id, title, description=None, due_at=None):
+    async def create_card(self, list_id, title, description=None, due_at=None, *, member_id):
         self.calls.append(("create_card", list_id, title, description, due_at))
         card = card_payload("new-card", title, list_id)
         self.cards["alpha-board"].append(card)

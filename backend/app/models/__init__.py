@@ -1,3 +1,4 @@
+from app.models.agent import AgentClient, AgentEvent, AgentOperation, AgentTask
 from app.models.app_state import AppState
 from app.models.auth import AuthSession, User
 from app.models.briefing import BriefingRun
@@ -11,6 +12,10 @@ from app.models.telegram import ActionQueueItem, TelegramSnapshot, TelegramUpdat
 from app.models.trello import TrelloSyncRun
 
 __all__ = [
+    "AgentClient",
+    "AgentEvent",
+    "AgentOperation",
+    "AgentTask",
     "ActionQueueItem",
     "AppState",
     "AppSetting",

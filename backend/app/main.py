@@ -8,6 +8,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
+from app.api.agent import agent_router, web_router
 from app.api.routes import router
 from app.core.config import Settings, settings, validate_deployment_security
 from app.core.db import init_db
@@ -106,6 +107,8 @@ def create_app(config: Settings = settings) -> FastAPI:
     )
 
     application.include_router(router)
+    application.include_router(agent_router)
+    application.include_router(web_router)
 
     frontend_dist = Path(__file__).resolve().parents[2] / "frontend" / "dist"
     if frontend_dist.exists():
