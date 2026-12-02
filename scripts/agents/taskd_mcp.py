@@ -6,18 +6,30 @@ from typing import Annotated, Literal
 
 from mcp.server.mcpserver import MCPServer
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
-from pydantic import Field
+from pydantic import ConfigDict, Field, with_config
+from typing_extensions import TypedDict
 
 from taskd_client import TaskDClient, TaskDError
 
 
 mcp = MCPServer("AlphaWave TaskD")
 READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
-State = Literal["backlog", "ready", "in_progress", "blocked", "needs_review", "done"]
+State = Literal["backlog", "ready", "in_progress", "blocked", "needs_review", "done", "cancelled"]
 ReportState = Literal["in_progress", "blocked", "needs_review", "ready"]
 Revision = Annotated[int, Field(ge=1)]
 Lease = Annotated[int, Field(ge=1, le=3600)]
 CompletionEvidence = Annotated[list[str], Field(min_length=1, max_length=30)]
+
+
+@with_config(ConfigDict(extra="forbid", json_schema_extra={"minProperties": 1}))
+class TaskEdits(TypedDict, total=False):
+    title: Annotated[str, Field(min_length=1, max_length=500)]
+    scope: Annotated[str, Field(min_length=1, max_length=200)]
+    priority_label: Literal["high", "medium_high", "medium", "low"] | None
+    notes: Annotated[str, Field(max_length=10000)] | None
+    next_step: Annotated[str, Field(min_length=1, max_length=4000)] | None
+    acceptance_criteria: Annotated[list[str], Field(max_length=30)]
+    execution_state: Literal["ready", "backlog"]
 
 
 def invoke(method, *args, **kwargs):
@@ -110,6 +122,33 @@ def complete_task(
     return invoke(
         "mutate", "complete", task_id=task_id, expected_revision=expected_revision,
         thread_id=thread_id, summary=summary, evidence=evidence, request_id=request_id,
+    )
+
+
+@mcp.tool()
+def edit_task(
+    task_id: str, expected_revision: Revision, thread_id: str, changes: TaskEdits,
+    request_id: str | None = None,
+):
+    """Edit a claimed card using its current revision. Omitted fields stay as they are.
+    Use null to clear notes, next_step, or priority_label, and [] to clear acceptance_criteria.
+    Setting execution_state to ready or backlog releases the claim.
+    """
+    return invoke(
+        "mutate", "edit", task_id=task_id, expected_revision=expected_revision,
+        thread_id=thread_id, request_id=request_id, **changes,
+    )
+
+
+@mcp.tool(annotations=ToolAnnotations(destructiveHint=True, openWorldHint=False))
+def discard_task(
+    task_id: str, expected_revision: Revision, thread_id: str,
+    reason: Annotated[str, Field(min_length=1, max_length=4000)], request_id: str | None = None,
+):
+    """Move a claimed card to TaskD trash, record why it was discarded, and release the claim."""
+    return invoke(
+        "mutate", "discard", task_id=task_id, expected_revision=expected_revision,
+        thread_id=thread_id, reason=reason, request_id=request_id,
     )
 
 

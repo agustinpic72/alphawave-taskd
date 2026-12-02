@@ -8,7 +8,7 @@ import sys
 from taskd_client import TaskDClient, TaskDError
 
 
-STATES = ("backlog", "ready", "in_progress", "blocked", "needs_review", "done")
+STATES = ("backlog", "ready", "in_progress", "blocked", "needs_review", "done", "cancelled")
 REPORT_STATES = ("in_progress", "blocked", "needs_review", "ready")
 
 
@@ -51,11 +51,35 @@ def parser():
 
     complete = commands.add_parser("complete", help="Complete a task with evidence")
 
-    for command in (upsert, claim, report, complete):
+    edit = commands.add_parser("edit", help="Edit a claimed card using its current revision")
+    edit.add_argument("--title", default=argparse.SUPPRESS)
+    edit.add_argument("--scope", default=argparse.SUPPRESS)
+    edit.add_argument("--execution-state", choices=("ready", "backlog"), default=argparse.SUPPRESS)
+    for field in ("notes", "next-step", "priority-label"):
+        value = edit.add_mutually_exclusive_group()
+        options = {"choices": ("high", "medium_high", "medium", "low")} if field == "priority-label" else {}
+        value.add_argument(f"--{field}", default=argparse.SUPPRESS, **options)
+        value.add_argument(
+            f"--clear-{field}", dest=field.replace("-", "_"), action="store_const",
+            const=None, default=argparse.SUPPRESS,
+        )
+    criteria = edit.add_mutually_exclusive_group()
+    criteria.add_argument(
+        "--acceptance-criterion", action="append", dest="acceptance_criteria", default=argparse.SUPPRESS,
+    )
+    criteria.add_argument(
+        "--clear-acceptance-criteria", dest="acceptance_criteria", action="store_const",
+        const=[], default=argparse.SUPPRESS,
+    )
+
+    discard_task = commands.add_parser("discard-task", help="Move a claimed card to TaskD trash")
+    discard_task.add_argument("--reason", required=True)
+
+    for command in (upsert, claim, report, complete, edit, discard_task):
         command.add_argument("--thread-id", required=True)
         command.add_argument("--request-id")
 
-    for command in (claim, report, complete):
+    for command in (claim, report, complete, edit, discard_task):
         command.add_argument("task_id")
         command.add_argument("--expected-revision", type=int, required=True)
 
@@ -74,8 +98,10 @@ def main():
     operation = args.pop("operation")
     try:
         client = TaskDClient()
-        if operation in {"claim", "complete", "report", "upsert"}:
+        if operation in {"claim", "complete", "report", "upsert", "edit"}:
             result = client.mutate(operation, **args)
+        elif operation == "discard-task":
+            result = client.mutate("discard", **args)
         elif operation == "list":
             result = client.list_tasks(**args)
         elif operation == "catalog":

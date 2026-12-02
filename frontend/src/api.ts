@@ -34,7 +34,7 @@ export type Task = {
   deleted_at: string | null;
 };
 
-export type AgentExecutionState = "backlog" | "ready" | "in_progress" | "blocked" | "needs_review" | "done";
+export type AgentExecutionState = "backlog" | "ready" | "in_progress" | "blocked" | "needs_review" | "done" | "cancelled";
 
 export type AgentWorkEvent = {
   id: string;

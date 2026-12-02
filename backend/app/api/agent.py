@@ -11,6 +11,8 @@ from app.schemas.agent import (
     AgentCatalog,
     AgentClaim,
     AgentComplete,
+    AgentDiscard,
+    AgentEdit,
     AgentReport,
     AgentState,
     AgentTaskList,
@@ -103,4 +105,20 @@ def complete_task(task_id: str, payload: AgentComplete, db: DB, client: Client) 
     return agent_work.write(
         db, client, "complete", task_id, payload,
         lambda db, client, now: agent_work.complete(db, client, task_id, payload, now),
+    )
+
+
+@agent_router.post("/tasks/{task_id}/edit")
+def edit_task(task_id: str, payload: AgentEdit, db: DB, client: Client) -> AgentTaskRead:
+    return agent_work.write(
+        db, client, "edit", task_id, payload,
+        lambda db, client, now: agent_work.edit(db, client, task_id, payload, now),
+    )
+
+
+@agent_router.post("/tasks/{task_id}/discard")
+def discard_task(task_id: str, payload: AgentDiscard, db: DB, client: Client) -> AgentTaskRead:
+    return agent_work.write(
+        db, client, "discard", task_id, payload,
+        lambda db, client, now: agent_work.discard(db, client, task_id, payload, now),
     )

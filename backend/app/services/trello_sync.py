@@ -228,12 +228,15 @@ def _upsert_task(
         "checklists": _checklist_metadata(checklists),
     }
 
-    task.title = card["name"]
+    manual_overrides = set(metadata.get("manual_detail_overrides") or [])
+    if "title" not in manual_overrides:
+        task.title = card["name"]
     task.task_kind = task_kind
     task.source_type = "trello"
     task.source_id = card["id"]
     task.source_url = card.get("shortUrl") or card.get("url")
-    task.scope = board.alias
+    if "scope" not in manual_overrides:
+        task.scope = board.alias
     task.origin_label = board.alias
     task.trello_board_id = board.board_id
     task.trello_board_name = board.name
@@ -242,7 +245,6 @@ def _upsert_task(
     task.trello_state = state
     task.checklist_done = checklist_done
     task.checklist_total = checklist_total
-    manual_overrides = set(metadata.get("manual_detail_overrides") or [])
     if "priority_label" not in manual_overrides:
         task.priority_label = _priority_label(card)
     task.due_at = card.get("due")

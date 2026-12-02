@@ -1,4 +1,5 @@
 import asyncio
+import json
 from argparse import Namespace
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
@@ -18,7 +19,7 @@ from app.models.tasks import Task
 from app.services import agent_work, auth
 from app.schemas.tasks import TaskCreate
 from app.services.tasks import complete_task, create_task, permanent_delete_task, restore_task, soft_delete_task
-from app.services.trello_sync import run_trello_sync
+from app.services.trello_sync import _sync_board, board_configs, run_trello_sync
 from test_trello_sync import FakeTrelloClient, configure_trello
 
 
@@ -351,3 +352,148 @@ def test_manual_complete_restore_and_permanent_delete_reconcile_agent_work(agent
     assert upsert(agent_setup, title="Changed payload after deletion").status_code == 409
     assert db_session.scalar(select(func.count(Task.id))) == 0
     assert upsert(agent_setup, request_id="replacement").json()["task"]["id"] != task_id
+
+
+def test_edit_is_partial_and_idempotent_against_current_claim(agent_setup):
+    client = agent_setup
+    created = upsert(client).json()
+    assert mutate(client, created, "edit", title="No claim").status_code == 409
+    claimed = mutate(client, created, "claim").json()
+    for token, status in (("other", 404), ("restricted", 404), ("read", 403), ("beta", 409)):
+        assert mutate(client, claimed, "edit", token=token, title="Forbidden").status_code == status
+    assert mutate(client, claimed, "edit", thread_id="another-chat", title="Forbidden").status_code == 409
+    assert mutate(client, created, "edit", title="Stale revision").status_code == 409
+    for changes in ({}, {"title": None}, {"scope": None}, {"execution_state": None},
+                    {"priority_label": "urgent"}, {"acceptance_criteria": None}, {"project_key": "q"}):
+        assert mutate(client, claimed, "edit", **changes).status_code == 422
+
+    changed = mutate(client, claimed, "edit", title=" Updated title ", priority_label="low").json()
+    assert changed["task"]["title"] == "Updated title"
+    assert changed["task"]["priority_label"] == "low"
+    assert changed["task"]["scope"] == claimed["task"]["scope"]
+    assert changed["next_step"] == claimed["next_step"]
+    assert changed["acceptance_criteria"] == claimed["acceptance_criteria"]
+    assert changed["claim_thread_id"] == claimed["claim_thread_id"]
+    assert changed["revision"] == claimed["revision"] + 1
+    assert changed["project_key"] == claimed["project_key"]
+    assert changed["events"][0]["event_type"] == "edited"
+    assert changed["events"][0]["client_id"] == "alpha"
+    assert changed["last_progress_at"] == claimed["last_progress_at"]
+    assert mutate(client, claimed, "edit", title="Updated title", priority_label="low").json() == changed
+
+    clear = {"execution_state": "backlog", "next_step": None, "priority_label": None, "acceptance_criteria": []}
+    edited = mutate(client, changed, "edit", request_id="clear", **clear).json()
+    assert edited["execution_state"] == "backlog"
+    assert edited["next_step"] is None
+    assert edited["task"]["priority_label"] is None
+    assert edited["acceptance_criteria"] == []
+    assert edited["lease_expires_at"] is None
+    assert edited["claim_client_id"] is None
+    assert mutate(client, changed, "edit", request_id="clear", **clear).json() == edited
+    del clear["next_step"]
+    assert mutate(client, changed, "edit", request_id="clear", **clear).status_code == 409
+
+
+def test_edit_trello_overrides_preserve_identity_and_metadata(agent_setup, db_session, monkeypatch):
+    configure_trello(monkeypatch)
+    trello = FakeTrelloClient()
+    assert asyncio.run(run_trello_sync(db_session, trello, user_id="one")).status == "ok"
+    local = db_session.scalar(select(Task).where(Task.source_id == "assigned-pending"))
+    metadata = json.loads(local.metadata_json)
+    metadata["other_metadata"] = {"unrelated": True}
+    local.metadata_json = json.dumps(metadata)
+    db_session.commit()
+    adopted = upsert(agent_setup, task_id=local.id).json()
+    claimed = mutate(agent_setup, adopted, "claim").json()
+    edited = mutate(
+        agent_setup, claimed, "edit", title="Curated local title", scope="Curated local scope",
+        priority_label=None, notes="Curated notes", next_step="New next step",
+        acceptance_criteria=["New criterion"], execution_state="ready",
+    ).json()
+    assert edited["next_step"] == "New next step"
+    assert edited["acceptance_criteria"] == ["New criterion"]
+    assert edited["claim_client_id"] is None
+
+    remote = trello.cards["alpha-board"][0]
+    remote["desc"] = "Updated remote description"
+    remote["name"] = "Updated remote title"
+    assert asyncio.run(run_trello_sync(db_session, trello, user_id="one")).status == "ok"
+    synced = agent_setup.get(f"{API}/{local.id}", headers=headers()).json()
+    task = synced["task"]
+    assert task["id"] == adopted["task"]["id"]
+    for field in ("source_type", "source_id", "source_url", "trello_board_id", "origin_label"):
+        assert task[field] == adopted["task"][field]
+    assert task["title"] == "Curated local title"
+    assert task["scope"] == "Curated local scope"
+    assert task["priority_label"] is None
+    read_metadata = json.loads(task["metadata_json"])
+    assert read_metadata["notes"] == "Curated notes"
+    assert read_metadata["other_metadata"] == {"unrelated": True}
+    assert read_metadata["manual_detail_overrides"] == ["priority_label", "scope", "title"]
+    assert read_metadata["trello"]["description"] == "Updated remote description"
+    assert synced["revision"] == edited["revision"]
+    assert synced["last_progress_at"] == claimed["last_progress_at"]
+
+    reclaimed = mutate(agent_setup, synced, "claim", request_id="claim-clear").json()
+    cleared = mutate(agent_setup, reclaimed, "edit", request_id="clear-notes", notes=None).json()
+    cleared_metadata = json.loads(cleared["task"]["metadata_json"])
+    assert cleared_metadata == read_metadata | {"notes": ""}
+
+
+def test_discard_stays_in_trash_without_suppressing_another_owners_trello_card(
+    agent_setup, db_session, monkeypatch,
+):
+    configure_trello(monkeypatch)
+    client = agent_setup
+    trello = FakeTrelloClient()
+    assert asyncio.run(run_trello_sync(db_session, trello, user_id="one")).status == "ok"
+    local = db_session.scalar(select(Task).where(Task.source_id == "assigned-pending"))
+    adopted = upsert(client, task_id=local.id).json()
+    claimed = mutate(client, adopted, "claim").json()
+    reason = "Duplicate of canonical work"
+    assert mutate(client, adopted, "discard", reason=reason).status_code == 409
+    assert mutate(client, claimed, "discard", reason=" ").status_code == 422
+    for token, status in (("other", 404), ("restricted", 404), ("read", 403), ("beta", 409)):
+        assert mutate(client, claimed, "discard", token=token, reason=reason).status_code == status
+    assert mutate(client, claimed, "discard", thread_id="another-chat", reason=reason).status_code == 409
+
+    result = mutate(client, claimed, "discard", reason=reason).json()
+    assert result["execution_state"] == "cancelled"
+    assert result["task"]["status"] == "deleted"
+    assert result["task"]["deleted_at"]
+    assert result["task"]["completed_at"] is None
+    assert result["task"]["source_id"] == "assigned-pending"
+    assert result["claim_client_id"] is None
+    assert result["lease_expires_at"] is None
+    assert result["revision"] == claimed["revision"] + 1
+    assert result["events"][0]["event_type"] == "discarded"
+    assert result["events"][0]["summary"] == reason
+    assert result["events"][0]["client_id"] == "alpha"
+    assert result["events"][0]["thread_id"] == "chat-a"
+    assert client.get(f"{API}/{local.id}", headers=headers()).status_code == 404
+    assert client.get(API, headers=headers()).json() == {"tasks": []}
+    assert client.get("/api/agent/v1/catalog", headers=headers()).json()["tasks"]
+    assert all(
+        card["id"] != local.id
+        for card in client.get("/api/agent/v1/catalog", headers=headers()).json()["tasks"]
+    )
+    assert mutate(client, claimed, "discard", reason=reason).json() == result
+    assert mutate(client, claimed, "discard", reason="Changed reason").status_code == 409
+
+    assert asyncio.run(run_trello_sync(db_session, trello, user_id="one")).tasks_created == 0
+    board = next(board for board in board_configs(db_session, user_id="one") if board.board_id == "alpha-board")
+    asyncio.run(_sync_board(db_session, trello, board, user_id="two", member_id="member-1"))
+    statuses = dict(db_session.execute(
+        select(Task.user_id, Task.status).where(Task.source_id == "assigned-pending")
+    ).all())
+    assert statuses == {"one": "deleted", "two": "active"}
+
+    trello.cards["alpha-board"][0]["idList"] = "list-hechas"
+    assert asyncio.run(run_trello_sync(db_session, trello, user_id="one")).tasks_completed == 0
+    db_session.refresh(local)
+    assert local.status == "deleted"
+    assert db_session.get(AgentTask, local.id).execution_state == "cancelled"
+    restore_task(db_session, local)
+    restored = client.get(f"{API}/{local.id}", headers=headers()).json()
+    assert restored["execution_state"] == "ready"
+    assert restored["task"]["status"] == "active"

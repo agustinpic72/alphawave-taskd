@@ -20,12 +20,15 @@ const stateLabels: Record<AgentExecutionState, string> = {
   blocked: "Bloqueada",
   needs_review: "Requiere revisión",
   done: "Terminada",
+  cancelled: "Cancelada",
 };
 
 const eventLabels: Record<string, string> = {
   adopted: "Tarea vinculada",
   claimed: "Reserva iniciada",
   completed: "Terminada",
+  discarded: "Descartada",
+  edited: "Tarea editada",
   created: "Tarea creada",
   criteria_added: "Criterios agregados",
   thread_linked: "Hilo vinculado",

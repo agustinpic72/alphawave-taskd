@@ -17,6 +17,8 @@ from app.schemas.agent import (
     AgentCatalog,
     AgentClaim,
     AgentComplete,
+    AgentDiscard,
+    AgentEdit,
     AgentEventRead,
     AgentReport,
     AgentRequest,
@@ -254,7 +256,8 @@ def write(
     mutate: Mutation,
 ) -> AgentTaskRead:
     require_access(client, write=True)
-    fingerprint = hash_token(json.dumps([operation, task_id, payload.model_dump(mode="json")], sort_keys=True))
+    fields = payload.model_dump(mode="json", exclude_unset=isinstance(payload, AgentEdit))
+    fingerprint = hash_token(json.dumps([operation, task_id, fields], sort_keys=True))
     try:
         lock_writes(db, client.user_id)
         client = authenticate(db, client.token_hash)
@@ -452,4 +455,37 @@ def complete(
     work.last_progress_at = now
     tasks.mark_task_completed(db, task, now=now)
     _record(db, work, client, payload.thread_id, "completed", now, summary=payload.summary, evidence=payload.evidence)
+    return work, task
+
+
+def edit(
+    db: Session, client: AgentClient, task_id: str, payload: AgentEdit, now: str,
+) -> tuple[AgentTask, Task]:
+    work, task = _versioned_work(db, client, task_id, payload)
+    _require_claim(work, client, payload.thread_id, now)
+    changes = payload.model_dump(exclude_unset=True, exclude=set(AgentVersionedRequest.model_fields))
+    task_changes = {key: changes[key] for key in ("title", "scope", "priority_label", "notes") if key in changes}
+    if task_changes:
+        tasks.mark_trello_overrides(task, {"title", "scope", "priority_label"}.intersection(task_changes))
+        tasks.apply_task_update(db, task, task_changes, now=now)
+    for field in ("next_step", "acceptance_criteria", "execution_state"):
+        if field in changes:
+            setattr(work, field, changes[field])
+    if "execution_state" in changes:
+        work.blocker = None
+        release_lease(work)
+    _record(db, work, client, payload.thread_id, "edited", now, summary=", ".join(sorted(changes)))
+    return work, task
+
+
+def discard(
+    db: Session, client: AgentClient, task_id: str, payload: AgentDiscard, now: str,
+) -> tuple[AgentTask, Task]:
+    work, task = _versioned_work(db, client, task_id, payload)
+    _require_claim(work, client, payload.thread_id, now)
+    tasks.mark_task_deleted(db, task, now=now)
+    work.execution_state = "cancelled"
+    work.blocker = None
+    release_lease(work)
+    _record(db, work, client, payload.thread_id, "discarded", now, summary=payload.reason)
     return work, task

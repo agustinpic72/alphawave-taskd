@@ -168,6 +168,55 @@ class ConnectorTests(unittest.TestCase):
         self.assertEqual(payloads[2]["evidence"], ["tests: passed", "review: approved"])
         self.assertEqual(len({payload["request_id"] for payload in payloads}), 3)
 
+    def test_cli_edit_distinguishes_omission_from_null_and_discards_task(self):
+        self.server.responses.extend([
+            (200, item(3, "backlog")),
+            (200, item(5, "cancelled", task={"id": "task-1", "status": "deleted"})),
+        ])
+        for args in (
+            (
+                "edit", "task-1", "--expected-revision", "2", "--thread-id", "thread-1",
+                "--title", "Curated", "--clear-notes", "--clear-priority-label",
+                "--clear-acceptance-criteria", "--execution-state", "backlog",
+            ),
+            (
+                "discard-task", "task-1", "--expected-revision", "4", "--thread-id", "thread-1",
+                "--reason", "Duplicate",
+            ),
+        ):
+            process = subprocess.run(
+                [sys.executable, str(AGENT_DIR / "taskd_cli.py"), *args],
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(process.returncode, 0, process.stderr)
+
+        edit, discard = self.server.calls
+        self.assertEqual(edit[1], PREFIX + "/tasks/task-1/edit")
+        changes = json.loads(edit[3])
+        self.assertEqual(changes["title"], "Curated")
+        self.assertIsNone(changes["notes"])
+        self.assertIsNone(changes["priority_label"])
+        self.assertNotIn("next_step", changes)
+        self.assertEqual(changes["acceptance_criteria"], [])
+        self.assertEqual(discard[1], PREFIX + "/tasks/task-1/discard")
+        self.assertEqual(json.loads(discard[3])["reason"], "Duplicate")
+
+    def test_queue_replays_discard_and_requires_deleted_result(self):
+        self.server.responses.append(None)
+        with self.assertRaises(QueuedError):
+            self.client.mutate(
+                "discard", task_id="task-1", expected_revision=2, thread_id="thread-1",
+                reason="Obsolete", request_id="discard-request",
+            )
+        self.server.responses.append((200, item(3, "cancelled")))
+        unconfirmed = self.client.flush()
+        self.assertEqual(unconfirmed["remaining"], 1)
+        self.assertEqual(unconfirmed["stopped"]["code"], "invalid_response")
+        self.server.responses.append((200, item(3, "cancelled", task={"id": "task-1", "status": "deleted"})))
+        self.assertEqual(self.client.flush()["remaining"], 0)
+        self.assertEqual(self.server.calls[0], self.server.calls[1])
+        self.assertEqual(self.server.calls[0], self.server.calls[2])
+
     def test_direct_conflict_has_type_and_never_queues_or_retries(self):
         self.server.responses.append((409, {"detail": "fixture secret " + TOKEN}))
         with self.assertRaises(APIError) as attempt:
@@ -243,6 +292,8 @@ class ConnectorTests(unittest.TestCase):
             (200, item(2, "in_progress", claim_thread_id="thread-1")),
             (409, {}),
             None,
+            (200, item(3, "ready")),
+            (200, item(5, "cancelled", task={"id": "task-1", "status": "deleted"})),
         ])
 
         async def interact():
@@ -254,8 +305,12 @@ class ConnectorTests(unittest.TestCase):
                 available = {tool.name for tool in tools.tools}
                 self.assertEqual(available, {
                     "list_tasks", "search_existing_tasks", "get_task", "upsert_task", "claim_task", "report_task",
-                    "complete_task", "flush_outbox", "discard_outbox_request",
+                    "complete_task", "edit_task", "discard_task", "flush_outbox", "discard_outbox_request",
                 })
+                edit_tool = next(tool for tool in tools.tools if tool.name == "edit_task")
+                self.assertIn("changes", edit_tool.input_schema["required"])
+                edit_fields = edit_tool.input_schema["$defs"]["TaskEdits"]["properties"]
+                self.assertIn({"type": "null"}, edit_fields["notes"]["anyOf"])
                 listed = await client.call_tool("list_tasks", {"project_key": "project a"})
                 self.assertFalse(listed.is_error)
                 self.assertEqual(listed.structured_content["tasks"][0]["revision"], 1)
@@ -271,5 +326,23 @@ class ConnectorTests(unittest.TestCase):
                 error = uncertain.structured_content["error"]
                 self.assertEqual(error["code"], "queued")
                 self.assertEqual(json.loads(self.server.calls[-1][3])["request_id"], error["request_id"])
+
+                edited = await client.call_tool("edit_task", {
+                    **args, "expected_revision": 2, "request_id": "edit-mcp",
+                    "changes": {"notes": None, "execution_state": "ready"},
+                })
+                self.assertFalse(edited.is_error)
+                self.assertEqual(edited.structured_content["execution_state"], "ready")
+                body = json.loads(self.server.calls[-1][3])
+                self.assertIn("notes", body)
+                self.assertIsNone(body["notes"])
+                self.assertNotIn("next_step", body)
+
+                discarded = await client.call_tool("discard_task", {
+                    **args, "expected_revision": 4, "request_id": "discard-mcp", "reason": "Obsolete",
+                })
+                self.assertFalse(discarded.is_error)
+                self.assertEqual(discarded.structured_content["execution_state"], "cancelled")
+                self.assertEqual(json.loads(self.server.calls[-1][3])["reason"], "Obsolete")
 
         asyncio.run(interact())

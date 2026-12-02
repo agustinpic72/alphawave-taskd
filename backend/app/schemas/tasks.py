@@ -3,6 +3,9 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
+PriorityLabel = Literal["high", "medium_high", "medium", "low"]
+
+
 class TaskBase(BaseModel):
     title: str = Field(min_length=1, max_length=500)
     scope: str = "Inbox"
@@ -179,7 +182,7 @@ class ManualTaskDetailsUpdate(BaseModel):
     expected_updated_at: str
     expected_version_token: str
     notes: str | None = Field(default=None, max_length=10000)
-    priority_label: Literal["high", "medium_high", "medium", "low"] | None = None
+    priority_label: PriorityLabel | None = None
     impact_score: int | None = Field(default=None, ge=1, le=5)
     urgency_score: int | None = Field(default=None, ge=1, le=5)
     blocking_score: int | None = Field(default=None, ge=1, le=5)

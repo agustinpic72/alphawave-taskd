@@ -2,10 +2,10 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
-from app.schemas.tasks import TaskRead
+from app.schemas.tasks import PriorityLabel, TaskRead
 
 
-AgentState = Literal["backlog", "ready", "in_progress", "blocked", "needs_review", "done"]
+AgentState = Literal["backlog", "ready", "in_progress", "blocked", "needs_review", "done", "cancelled"]
 Key = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
 Description = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
 Title = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
@@ -54,6 +54,30 @@ class AgentReport(AgentVersionedRequest):
 class AgentComplete(AgentVersionedRequest):
     summary: Description
     evidence: list[Description] = Field(min_length=1, max_length=30)
+
+
+class AgentEdit(AgentVersionedRequest):
+    title: Title | None = None
+    scope: Key | None = None
+    priority_label: PriorityLabel | None = None
+    notes: str | None = Field(default=None, max_length=10000)
+    next_step: Description | None = None
+    acceptance_criteria: list[Description] = Field(default_factory=list, max_length=30)
+    execution_state: Literal["ready", "backlog"] | None = None
+
+    @model_validator(mode="after")
+    def require_changes(self):
+        changed_fields = self.model_fields_set.difference(AgentVersionedRequest.model_fields)
+        if not changed_fields:
+            raise ValueError("Provide at least one field to edit.")
+        for field in ("title", "scope", "execution_state"):
+            if field in changed_fields and getattr(self, field) is None:
+                raise ValueError(f"{field} cannot be null.")
+        return self
+
+
+class AgentDiscard(AgentVersionedRequest):
+    reason: Description
 
 
 class AgentThreadRead(BaseModel):
