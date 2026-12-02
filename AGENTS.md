@@ -7,3 +7,5 @@ Keep the user's current scope and deployment instructions authoritative. Recordi
 Backend validation uses `PYTHONPATH=backend backend/.venv/bin/python -m pytest -q backend/tests`. Frontend validation uses `npm --prefix frontend run build` and `npm --prefix frontend run lint`. Connector tests use `python3 -m unittest discover -s scripts/agents/tests`; the optional MCP runtime also exercises the stdio protocol. Browser regression tests must use an isolated fixture API and database, not the personal service's data.
 
 Maintain compatibility with existing local and Trello tasks. Agent execution state and evidence belong to the agent sidecar; preserve the real Trello association and do not treat synchronization timestamps as proof of progress. Mutations need atomic revision checks, stable idempotency IDs, and actor attribution.
+
+Before pushing shared revisions, run the publication audit and use `scripts/dev/publication-pre-push.sh` from the local Git pre-push hook to check each pushed ref's full history. Set `git config --local taskd.privateTermsFile /absolute/path` to an untracked private terms file.

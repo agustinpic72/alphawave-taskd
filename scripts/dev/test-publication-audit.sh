@@ -111,3 +111,65 @@ secure_output="$(run_audit)"
 grep -Fq 'Deployment examples fail closed.' <<< "$secure_output"
 
 printf 'PASS: publication audit regression fixtures\n'
+
+HOOK_SCRIPT="$ROOT_DIR/scripts/dev/publication-pre-push.sh"
+TAXONOMY_SCRIPT="$ROOT_DIR/scripts/dev/publication_taxonomy.py"
+baseline="$(git rev-parse HEAD)"
+clean_commit="$(git commit-tree "HEAD^{tree}" -p "$baseline" -m 'Clean commit')"
+zero_oid="${baseline//?/0}"
+
+run_hook() {
+  printf 'refs/heads/local %s %s %s\n' "$1" "${2:-refs/heads/public}" "$zero_oid" |
+    env -u PUBLICATION_AUDIT_PRIVATE_TERMS_FILE "$HOOK_SCRIPT" 2>&1
+}
+
+set +e
+missing_config_output="$(run_hook "$clean_commit")"
+missing_config_status=$?
+set -e
+[[ "$missing_config_status" -eq 2 ]]
+grep -Fq 'Configure a private terms file' <<< "$missing_config_output"
+
+git config --local taskd.privateTermsFile "$PRIVATE_TERMS_FILE"
+git read-tree "$baseline"
+printf '%s\n' 'Synthetic public fixture.' > PRIVATE_TERM_ALPHA.txt
+printf '%s\n' 'UFJJVkFURV9URVJNX0FMUEhB' > fixture.txt
+git add PRIVATE_TERM_ALPHA.txt fixture.txt
+dirty_tree="$(git write-tree)"
+dirty_commit="$(git commit-tree "$dirty_tree" -p "$baseline" -m 'PRIVATE_TERM_BETA')"
+restored_commit="$(git commit-tree "HEAD^{tree}" -p "$dirty_commit" -m 'Restored public tree')"
+git update-ref refs/heads/dirty "$restored_commit"
+
+# An unrelated local ref does not contribute to a clean ref's pushed history.
+run_hook "$clean_commit"
+set +e
+historical_output="$(run_hook "$restored_commit")"
+historical_status=$?
+set -e
+[[ "$historical_status" -eq 1 ]]
+grep -Fq 'commit/literal' <<< "$historical_output"
+grep -Fq 'path/literal' <<< "$historical_output"
+grep -Fq 'raw/base64' <<< "$historical_output"
+! grep -Eq 'PRIVATE_TERM_(ALPHA|BETA)|UFJJVkFURV9URVJNX0FMUEhB' <<< "$historical_output"
+
+set +e
+revision_output="$(PUBLICATION_AUDIT_PRIVATE_TERMS_FILE="$PRIVATE_TERMS_FILE"   python3 "$TAXONOMY_SCRIPT" --history "$restored_commit" 2>&1)"
+revision_status=$?
+set -e
+[[ "$revision_status" -eq 1 ]]
+[[ "$revision_output" == "$historical_output" ]]
+
+git tag -a clean-tag "$clean_commit" -m 'PRIVATE_TERM_ALPHA'
+set +e
+tag_output="$(run_hook "$(git rev-parse refs/tags/clean-tag)")"
+tag_status=$?
+ref_output="$(run_hook "$clean_commit" refs/heads/PRIVATE_TERM_ALPHA)"
+ref_status=$?
+set -e
+[[ "$tag_status" -eq 1 ]]
+grep -Fq 'tag/literal' <<< "$tag_output"
+[[ "$ref_status" -eq 1 ]]
+grep -Fq 'ref/literal' <<< "$ref_output"
+run_hook "$zero_oid" refs/heads/PRIVATE_TERM_ALPHA
+
+printf 'PASS: publication history and pre-push regression fixtures\n'
