@@ -717,11 +717,11 @@ export function fetchAgentWork(signal?: AbortSignal) {
   return request<{ tasks: AgentWorkItem[] }>("/api/agent-work", { signal });
 }
 
-export function fetchTasks(status = "active", q = "", scope = "") {
+export function fetchTasks(status = "active", q = "", scope = "", signal?: AbortSignal) {
   const params = new URLSearchParams({ status });
   if (q.trim()) params.set("q", q.trim());
   if (scope.trim()) params.set("scope", scope.trim());
-  return request<TaskListResponse>(`/api/tasks?${params.toString()}`);
+  return request<TaskListResponse>(`/api/tasks?${params.toString()}`, { signal, cache: "no-store" });
 }
 
 export function createTask(payload: string | TaskCreatePayload) {
@@ -912,12 +912,12 @@ export function cancelReminder(id: string) {
   return request<Reminder>(`/api/reminders/${id}/cancel`, { method: "POST" });
 }
 
-export function fetchTodayPlan() {
-  return request<TodayPlan>("/api/planning/today");
+export function fetchTodayPlan(signal?: AbortSignal) {
+  return request<TodayPlan>("/api/planning/today", { signal, cache: "no-store" });
 }
 
-export function fetchNowPlan() {
-  return request<NowPlan>("/api/planning/now");
+export function fetchNowPlan(signal?: AbortSignal) {
+  return request<NowPlan>("/api/planning/now", { signal, cache: "no-store" });
 }
 
 export function fetchBriefingStatus() {

@@ -10,6 +10,17 @@ from taskd_client import TaskDClient, TaskDError
 
 STATES = ("backlog", "ready", "in_progress", "blocked", "needs_review", "done", "cancelled")
 REPORT_STATES = ("in_progress", "blocked", "needs_review", "ready")
+SCOPE_HELP = (
+    "Short TaskD UI category such as Work, Home, Personal, or Inbox (1–200 characters). "
+    "Put work details in acceptance criteria or task notes."
+)
+
+
+def scope_category(value):
+    category = value.strip()
+    if not 1 <= len(category) <= 200:
+        raise argparse.ArgumentTypeError(SCOPE_HELP)
+    return category
 
 
 def parser():
@@ -35,7 +46,7 @@ def parser():
     upsert.add_argument("--project-key", required=True)
     upsert.add_argument("--work-key", required=True)
     upsert.add_argument("--title", required=True)
-    upsert.add_argument("--scope", default="Inbox")
+    upsert.add_argument("--scope", type=scope_category, default="Inbox", help=SCOPE_HELP)
     upsert.add_argument("--task-id")
     upsert.add_argument("--acceptance-criterion", action="append", dest="acceptance_criteria", default=[])
     upsert.add_argument("--next-step")
@@ -53,7 +64,7 @@ def parser():
 
     edit = commands.add_parser("edit", help="Edit a claimed card using its current revision")
     edit.add_argument("--title", default=argparse.SUPPRESS)
-    edit.add_argument("--scope", default=argparse.SUPPRESS)
+    edit.add_argument("--scope", type=scope_category, default=argparse.SUPPRESS, help=SCOPE_HELP)
     edit.add_argument("--execution-state", choices=("ready", "backlog"), default=argparse.SUPPRESS)
     for field in ("notes", "next-step", "priority-label"):
         value = edit.add_mutually_exclusive_group()

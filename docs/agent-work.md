@@ -44,6 +44,8 @@ python3 scripts/agents/taskd_cli.py list --project-key alphawave-taskd
 
 Use `catalog --q` to look for existing cards before creating work. Use the returned `next_offset` to page through results. Project-scoped credentials see managed work in their allowed projects. Adoption of an unmanaged card requires a credential with access across the owner's TaskD projects.
 
+Use the canonical `project_key` from repository instructions, an existing linked TaskD record, or explicit user context. The `scope` field labels the card in the TaskD UI. Use a short category such as Work, Home, Personal, or Inbox and put work details in acceptance criteria or task notes.
+
 TaskD assigns a revision to the record. Use the current revision and the claiming thread ID to report or complete. A subsequent chat can link to the same canonical task and may take over only when the API permits a new claim.
 
 `edit_task` accepts a `changes` object containing title, scope, priority_label, notes, next_step, acceptance_criteria, or execution_state (`ready`/`backlog`). Explicit null clears notes, next_step, or priority; `[]` clears criteria. Setting execution_state releases the claim. Local title, scope and priority edits survive Trello synchronization while preserving the original card/board IDs. Use backlog for deferred work; a stored idea does not authorize execution.
@@ -62,7 +64,7 @@ On installations opting into global tracking, add this requirement to `$CODEX_HO
 
 > Read the alphawave-taskd skill at the start of every chat. For each new user request, evaluate whether to link existing work, create meaningful work, continue the current task, or create no record. Track substantive implementation, investigation, actionable planning and handoffs. Casual questions normally require no record or API call. Search before creating, preserve stable project identity, and respect claims and authorization.
 
-This is agent guidance, not a server-enforced proof that every response consulted TaskD. Existing chats must receive the updated instructions on their next turn; they can use the CLI when their MCP tool inventory has not refreshed. No extra inference call or database record is needed for an ordinary no-tracking decision.
+This is agent guidance, not a server-enforced proof that every response consulted TaskD. Some existing chats may have a different MCP tool inventory. If the TaskD tools are absent, use the CLI to continue with the same tasks, claims, revisions, and queued requests. No extra inference call or database record is needed for an ordinary no-tracking decision.
 
 Repository `AGENTS.md` files should additionally supply a stable project key. For example:
 

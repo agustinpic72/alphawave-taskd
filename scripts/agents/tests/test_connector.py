@@ -168,6 +168,28 @@ class ConnectorTests(unittest.TestCase):
         self.assertEqual(payloads[2]["evidence"], ["tests: passed", "review: approved"])
         self.assertEqual(len({payload["request_id"] for payload in payloads}), 3)
 
+    def test_cli_upsert_validates_scope_before_contacting_the_api(self):
+        command = [
+            sys.executable, str(AGENT_DIR / "taskd_cli.py"),
+            "upsert", "--project-key", "project a", "--work-key", "feature",
+            "--title", "Work", "--thread-id", "thread-1", "--scope",
+        ]
+        for scope in (" " * 3, "a" * 201):
+            with self.subTest(scope=scope):
+                rejected = subprocess.run(
+                    [*command, scope], capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(rejected.returncode, 2)
+                self.assertIn("Short TaskD UI category", rejected.stderr)
+                self.assertEqual(self.server.calls, [])
+
+        self.server.responses.append((200, item()))
+        accepted = subprocess.run(
+            [*command, " Work "], capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertEqual(json.loads(self.server.calls[0][3])["scope"], "Work")
+
     def test_cli_edit_distinguishes_omission_from_null_and_discards_task(self):
         self.server.responses.extend([
             (200, item(3, "backlog")),
@@ -288,6 +310,7 @@ class ConnectorTests(unittest.TestCase):
         from mcp import Client, StdioServerParameters
 
         self.server.responses.extend([
+            (200, item()),
             (200, {"tasks": [item()]}),
             (200, item(2, "in_progress", claim_thread_id="thread-1")),
             (409, {}),
@@ -307,6 +330,25 @@ class ConnectorTests(unittest.TestCase):
                     "list_tasks", "search_existing_tasks", "get_task", "upsert_task", "claim_task", "report_task",
                     "complete_task", "edit_task", "discard_task", "flush_outbox", "discard_outbox_request",
                 })
+                upsert_tool = next(tool for tool in tools.tools if tool.name == "upsert_task")
+                scope_field = upsert_tool.input_schema["properties"]["scope"]
+                self.assertEqual(scope_field["minLength"], 1)
+                self.assertEqual(scope_field["maxLength"], 200)
+                self.assertIn("Short TaskD UI category", scope_field["description"])
+                upsert_args = {
+                    "project_key": "project a", "work_key": "feature",
+                    "title": "Work", "thread_id": "thread-1",
+                }
+                for scope in (" " * 3, "a" * 201):
+                    rejected = await client.call_tool("upsert_task", {**upsert_args, "scope": scope})
+                    self.assertTrue(rejected.is_error)
+                    self.assertEqual(self.server.calls, [])
+
+                upserted = await client.call_tool("upsert_task", {**upsert_args, "scope": " Work "})
+                self.assertFalse(upserted.is_error)
+                self.assertEqual(upserted.structured_content["task"]["id"], "task-1")
+                self.assertEqual(json.loads(self.server.calls[-1][3])["scope"], "Work")
+
                 edit_tool = next(tool for tool in tools.tools if tool.name == "edit_task")
                 self.assertIn("changes", edit_tool.input_schema["required"])
                 edit_fields = edit_tool.input_schema["$defs"]["TaskEdits"]["properties"]

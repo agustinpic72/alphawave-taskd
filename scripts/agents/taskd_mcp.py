@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 
 from mcp.server.mcpserver import MCPServer
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
-from pydantic import ConfigDict, Field, with_config
+from pydantic import ConfigDict, Field, StringConstraints, with_config
 from typing_extensions import TypedDict
 
 from taskd_client import TaskDClient, TaskDError
@@ -19,12 +19,20 @@ ReportState = Literal["in_progress", "blocked", "needs_review", "ready"]
 Revision = Annotated[int, Field(ge=1)]
 Lease = Annotated[int, Field(ge=1, le=3600)]
 CompletionEvidence = Annotated[list[str], Field(min_length=1, max_length=30)]
+Scope = Annotated[
+    str,
+    StringConstraints(strip_whitespace=True, min_length=1, max_length=200),
+    Field(description=(
+        "Short TaskD UI category such as Work, Home, Personal, or Inbox. "
+        "Put work details in acceptance criteria or task notes."
+    )),
+]
 
 
 @with_config(ConfigDict(extra="forbid", json_schema_extra={"minProperties": 1}))
 class TaskEdits(TypedDict, total=False):
     title: Annotated[str, Field(min_length=1, max_length=500)]
-    scope: Annotated[str, Field(min_length=1, max_length=200)]
+    scope: Scope
     priority_label: Literal["high", "medium_high", "medium", "low"] | None
     notes: Annotated[str, Field(max_length=10000)] | None
     next_step: Annotated[str, Field(min_length=1, max_length=4000)] | None
@@ -72,7 +80,7 @@ def upsert_task(
     work_key: str,
     title: str,
     thread_id: str,
-    scope: str = "Inbox",
+    scope: Scope = "Inbox",
     task_id: str | None = None,
     acceptance_criteria: list[str] | None = None,
     next_step: str | None = None,
