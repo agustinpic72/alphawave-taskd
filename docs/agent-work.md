@@ -45,7 +45,7 @@ python3 scripts/agents/taskd_cli.py list --project-key alphawave-taskd
 
 Use `catalog --q` to look for existing cards before creating work. Use the returned `next_offset` to page through results. Project-scoped credentials see managed work in their allowed projects. Adoption of an unmanaged card requires a credential with access across the owner's TaskD projects.
 
-Use the canonical `project_key` from repository instructions, an existing linked TaskD record, or explicit user context. The `scope` field labels the card in the TaskD UI. Use a short category such as Work, Home, or Inbox and put work details in acceptance criteria or task notes.
+Use the canonical `project_key` from repository instructions, an existing linked TaskD record, or explicit user context. The `scope` field labels the card in the TaskD UI. Use a short category such as Work, Home, Personal, or Inbox and put work details in acceptance criteria or task notes.
 
 TaskD assigns a revision to the record. Use the current revision and the claiming thread ID to report or complete. A subsequent chat can link to the same canonical task and may take over only when the API permits a new claim.
 

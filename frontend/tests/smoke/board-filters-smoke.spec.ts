@@ -4,8 +4,8 @@ import { assertNoHorizontalOverflow, installBrowserGuards } from "./helpers";
 
 type Board = { alias: string; name: string; board_id: string; enabled: boolean };
 const fewBoards: Board[] = [
-  { alias: "Work", name: "Product Planning", board_id: "demo-product", enabled: true },
-  { alias: "Home", name: "Team Documentation", board_id: "demo-docs", enabled: true },
+  { alias: "Product", name: "Product Planning", board_id: "demo-product", enabled: true },
+  { alias: "Docs", name: "Team Documentation", board_id: "demo-docs", enabled: true },
   { alias: "Platform", name: "Platform Engineering", board_id: "demo-platform", enabled: true },
 ];
 
@@ -26,8 +26,8 @@ function task(id: string, title: string, boardId: string | null, scope: string):
 async function fixture(page: Page, initialBoards = fewBoards) {
   let boards = initialBoards;
   const tasks = [
-    task("Work", "Revisar métricas Work", "demo-product", "Work"),
-    task("Home", "Revisar documentación Home", "demo-docs", "Home"),
+    task("product", "Revisar métricas de producto", "demo-product", "Product"),
+    task("docs", "Revisar documentación del equipo", "demo-docs", "Docs"),
     task("platform", "Revisar API de voz", "demo-platform", "Platform"),
     task("local", "Revisar notas locales", null, "Platform"),
     task("inbox", "Idea para el fin de semana", null, "Inbox"),
@@ -78,16 +78,16 @@ test("few boards combine with text and filter by actual link, not scope", async 
 test("selection survives responsive changes; searchable mobile dropdown supports keyboard", async ({ page }, testInfo) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await fixture(page);
-  await filter(page).getByRole("button", { name: "Work", exact: true }).click();
+  await filter(page).getByRole("button", { name: "Product", exact: true }).click();
   await page.setViewportSize({ width: 390, height: 844 });
-  const trigger = filter(page).getByRole("button", { name: "Tablero: Work", exact: true });
+  const trigger = filter(page).getByRole("button", { name: "Tablero: Product", exact: true });
   await expect(trigger).toBeVisible();
   await expect(page.getByTestId("task-card")).toHaveCount(1);
   await trigger.focus();
   await trigger.press("ArrowDown");
   const search = page.getByRole("combobox", { name: "Buscar tablero" });
   await expect(search).toBeFocused();
-  await search.fill("automation");
+  await search.fill("engineering");
   await expect(page.getByRole("option")).toHaveCount(1);
   await page.screenshot({ path: testInfo.outputPath("mobile-dropdown.png"), fullPage: true });
   await search.press("Enter");
