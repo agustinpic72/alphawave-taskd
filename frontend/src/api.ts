@@ -331,6 +331,9 @@ export type BriefingRun = {
 export type PlanItem = {
   task: Task;
   reason: string;
+  next_step?: string | null;
+  execution_state?: AgentExecutionState | null;
+  activity_state?: AgentWorkItem["activity_state"] | null;
   priority?: PriorityExplanation | null;
 };
 
@@ -344,6 +347,7 @@ export type PlanRecommendation = {
 
 export type TodayPlan = {
   groups: Array<{ key: string; title: string; items: PlanItem[]; summary?: string }>;
+  deferred_count?: number;
   summary?: string;
   recommendations?: PlanRecommendation[];
   warnings?: string[];
@@ -353,6 +357,9 @@ export type NowPlan = {
   recommended: PlanItem[];
   afterwards: PlanItem[];
   avoid: PlanItem[];
+  delegated?: PlanItem[];
+  waiting?: PlanItem[];
+  deferred_count?: number;
   summary?: string;
   alternatives?: PlanRecommendation[];
   warnings?: string[];

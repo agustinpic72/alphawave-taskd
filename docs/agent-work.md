@@ -76,3 +76,9 @@ Repository `AGENTS.md` files should additionally supply a stable project key. Fo
 For bounded mechanical triage, copy `scripts/agents/codex/taskd-triage.toml` to `~/.codex/agents/taskd-triage.toml`. This custom agent selects Sol with low reasoning without changing the primary chat. Prefer Luna only when the active runtime actually supports it. A model in a local cache is not proof of account access: the local CLI account rejected both Luna and Sol on 2026-12-02, while this desktop session successfully executed Sol subagents. Do not retry rejected CLI models on every update. MCP and the Python CLI perform tracking operations without an LLM.
 
 Run the connector tests with `python3 -m unittest discover -s scripts/agents/tests`. Running the same command with the SDK environment's Python also exercises MCP over stdio.
+
+## Planning with agent work
+
+Today and Now use agent execution state as well as task priority. Ready work and pending reviews can be suggested to the user; review cards show the recorded next step. Work with an active claim is shown separately as delegated work. Blocked work and expired in-progress claims appear in the waiting section, where stale work needs a status check before being resumed. Backlog tasks remain available in TODO and do not become immediate recommendations because of an old due date.
+
+The same eligibility policy applies to alternatives and priority-order proposals. Reordering preserves excluded tasks at the end and keeps their relative order. Existing tasks without agent tracking retain their planning behavior. These planning reads do not change claims, execution states, or external integrations.

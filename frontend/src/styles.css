@@ -2785,6 +2785,40 @@ h2 {
   gap: 18px;
 }
 
+.todo-focus {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 18px;
+  padding: 12px 14px;
+  border: 1px solid #3b4c44;
+  border-radius: 8px;
+  background: #171f1c;
+}
+
+.todo-focus > div {
+  flex: 1 1 15rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.todo-focus h2,
+.todo-focus p {
+  margin: 0;
+  color: #b8c2bd;
+  font-size: 0.86rem;
+  line-height: 1.4;
+}
+
+.todo-focus .todo-focus-title {
+  margin: 3px 0;
+  color: #f2eee8;
+  font-size: 1rem;
+  font-weight: 800;
+}
+
 .plan-grid {
   display: grid;
   gap: 18px;
@@ -2843,6 +2877,27 @@ h2 {
   display: grid;
   gap: 8px;
   margin-top: -4px;
+  overflow-wrap: anywhere;
+  color: #aeb8b2;
+  font-size: 0.86rem;
+}
+
+.plan-status-item {
+  margin-top: 0;
+}
+
+.plan-status-heading {
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+.plan-status-heading strong,
+.plan-next-step {
+  color: #f2eee8;
+}
+
+.plan-deferred {
+  margin: 12px 0 0;
   color: #aeb8b2;
   font-size: 0.86rem;
 }
@@ -2853,7 +2908,7 @@ h2 {
   gap: 6px;
 }
 
-.plan-item-reason strong {
+.plan-item-meta strong {
   padding: 3px 8px;
   border: 1px solid #2f393b;
   border-radius: 999px;
