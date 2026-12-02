@@ -299,7 +299,9 @@ class TaskDClient:
 
     def send_mutation(self, path, body):
         operation = path.rsplit("/", 1)[-1]
-        if not path.startswith("/tasks/") or operation not in {"upsert", "claim", "report", "complete", "edit", "discard"}:
+        if not path.startswith("/tasks/") or operation not in {
+            "upsert", "claim", "report", "complete", "edit", "transfer", "discard",
+        }:
             raise OutboxError("Invalid TaskD mutation in the outbox.")
         result = self.request(path, body)
         verify_item(result)
@@ -321,16 +323,22 @@ class TaskDClient:
                 raise ProtocolError("TaskD returned a revision that does not confirm the change.")
             expected_state = {
                 "claim": "in_progress", "report": body.get("state"), "complete": "done",
-                "edit": body.get("execution_state", "in_progress"), "discard": "cancelled",
+                "edit": body.get("execution_state", "in_progress"), "transfer": "in_progress",
+                "discard": "cancelled",
             }[operation]
             if result["execution_state"] != expected_state:
                 raise ProtocolError("TaskD returned a state that does not confirm the change.")
-            if expected_state == "in_progress" and operation in {"claim", "edit"}:
+            if expected_state == "in_progress" and operation in {"claim", "edit", "transfer"}:
                 if result.get("claim_thread_id") != body["thread_id"].strip():
                     raise ProtocolError("TaskD returned a claim for a different thread.")
             if operation in {"edit", "discard"} and expected_state != "in_progress":
                 if any(result.get(key) is not None for key in ("claim_client_id", "claim_thread_id", "lease_expires_at")):
                     raise ProtocolError("TaskD did not confirm that the claim was released.")
+            if operation == "transfer" and any(
+                result.get(key) != body[key].strip()
+                for key in ("project_key", "work_key") if key in body
+            ):
+                raise ProtocolError("TaskD returned a result for a different destination.")
             if operation == "discard" and result["task"].get("status") != "deleted":
                 raise ProtocolError("TaskD did not confirm that the card was moved to trash.")
         return result

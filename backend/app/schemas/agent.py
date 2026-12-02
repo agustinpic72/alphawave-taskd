@@ -76,6 +76,12 @@ class AgentEdit(AgentVersionedRequest):
         return self
 
 
+class AgentTransfer(AgentVersionedRequest):
+    source_project_key: Key
+    project_key: Key
+    work_key: Key | None = None
+
+
 class AgentDiscard(AgentVersionedRequest):
     reason: Description
 

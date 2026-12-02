@@ -16,6 +16,7 @@ mcp = MCPServer("AlphaWave TaskD")
 READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 State = Literal["backlog", "ready", "in_progress", "blocked", "needs_review", "done", "cancelled"]
 ReportState = Literal["in_progress", "blocked", "needs_review", "ready"]
+Key = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
 Revision = Annotated[int, Field(ge=1)]
 Lease = Annotated[int, Field(ge=1, le=3600)]
 CompletionEvidence = Annotated[list[str], Field(min_length=1, max_length=30)]
@@ -23,7 +24,7 @@ Scope = Annotated[
     str,
     StringConstraints(strip_whitespace=True, min_length=1, max_length=200),
     Field(description=(
-        "Short TaskD UI category such as Work, Home, Personal, or Inbox. "
+        "Short TaskD UI category such as Work, Home, or Inbox. "
         "Put work details in acceptance criteria or task notes."
     )),
 ]
@@ -145,6 +146,22 @@ def edit_task(
     return invoke(
         "mutate", "edit", task_id=task_id, expected_revision=expected_revision,
         thread_id=thread_id, request_id=request_id, **changes,
+    )
+
+
+@mcp.tool()
+def transfer_task(
+    task_id: str, expected_revision: Revision, thread_id: str,
+    source_project_key: Key, project_key: Key, work_key: Key | None = None,
+    request_id: str | None = None,
+):
+    """Move claimed work from source_project_key to project_key, keeping the card and lease.
+    Omit work_key to keep its current value. The credential needs write access to both projects.
+    """
+    return invoke(
+        "mutate", "transfer", task_id=task_id, expected_revision=expected_revision,
+        thread_id=thread_id, source_project_key=source_project_key, project_key=project_key,
+        work_key=work_key, request_id=request_id,
     )
 
 

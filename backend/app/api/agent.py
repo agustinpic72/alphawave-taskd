@@ -17,6 +17,7 @@ from app.schemas.agent import (
     AgentState,
     AgentTaskList,
     AgentTaskRead,
+    AgentTransfer,
     AgentUpsert,
     Key,
 )
@@ -113,6 +114,14 @@ def edit_task(task_id: str, payload: AgentEdit, db: DB, client: Client) -> Agent
     return agent_work.write(
         db, client, "edit", task_id, payload,
         lambda db, client, now: agent_work.edit(db, client, task_id, payload, now),
+    )
+
+
+@agent_router.post("/tasks/{task_id}/transfer")
+def transfer_task(task_id: str, payload: AgentTransfer, db: DB, client: Client) -> AgentTaskRead:
+    return agent_work.write(
+        db, client, "transfer", task_id, payload,
+        lambda db, client, now: agent_work.transfer(db, client, task_id, payload, now),
     )
 
 

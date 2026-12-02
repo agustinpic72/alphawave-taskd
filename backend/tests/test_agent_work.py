@@ -497,3 +497,88 @@ def test_discard_stays_in_trash_without_suppressing_another_owners_trello_card(
     restored = client.get(f"{API}/{local.id}", headers=headers()).json()
     assert restored["execution_state"] == "ready"
     assert restored["task"]["status"] == "active"
+
+
+def test_transfer_preserves_card_lease_threads_and_history(agent_setup, db_session, monkeypatch):
+    client = agent_setup
+    configure_trello(monkeypatch)
+    trello = FakeTrelloClient()
+    assert asyncio.run(run_trello_sync(db_session, trello, user_id="one")).status == "ok"
+    card_id = db_session.scalar(select(Task.id).where(Task.source_id == "assigned-pending"))
+    source = {"project_key": "project-alpha", "work_key": "feature"}
+    destination = {"source_project_key": "project-alpha", "project_key": "project-beta"}
+    created = upsert(client, task_id=card_id, **source).json()
+    linked = upsert(client, thread_id="chat-b", request_id="link-transfer", **source).json()
+    claimed = mutate(client, linked, "claim").json()
+    reported = mutate(
+        client, claimed, "report", state="in_progress", summary="Verified", next_step="Review",
+        evidence=["Build passed"],
+    ).json()
+
+    response = mutate(client, reported, "transfer", **destination)
+    assert response.status_code == 200
+    moved = response.json()
+    assert moved["revision"] == reported["revision"] + 1
+    assert moved["project_key"] == "project-beta"
+    assert moved["work_key"] == "feature"
+    for field in (
+        "task", "threads", "acceptance_criteria", "execution_state", "next_step", "claim_client_id",
+        "claim_thread_id", "lease_expires_at", "last_progress_at",
+    ):
+        assert moved[field] == reported[field]
+    event = moved["events"][0]
+    assert event["event_type"] == "transferred"
+    assert event["client_id"] == "alpha"
+    assert event["thread_id"] == "chat-a"
+    assert event["summary"] == "project-alpha/feature → project-beta/feature"
+    assert moved["events"][1:] == reported["events"]
+    assert client.get(API, headers=headers(), params={"project_key": "project-alpha"}).json()["tasks"] == []
+    assert client.get(API, headers=headers(), params={"project_key": "project-beta"}).json()["tasks"] == [moved]
+    assert client.get(f"{API}/{card_id}", headers=headers()).json() == moved
+    assert mutate(client, reported, "transfer", **destination).json() == moved
+    assert mutate(client, reported, "transfer", work_key="different", **destination).status_code == 409
+    assert upsert(client, task_id=card_id, **source).json() == created
+
+    db_session.get(AgentClient, "alpha").project_allowlist = ["project-alpha"]
+    db_session.commit()
+    assert upsert(client, task_id=card_id, **source).status_code == 403
+    assert mutate(client, reported, "transfer", **destination).status_code == 403
+    db_session.get(AgentClient, "alpha").project_allowlist = ["project-beta"]
+    db_session.commit()
+    assert mutate(client, reported, "transfer", **destination).status_code == 403
+    assert client.get(f"{API}/{card_id}", headers=headers()).json() == moved
+
+
+def test_transfer_rejects_conflicts_without_changing_either_task(agent_setup, db_session, monkeypatch):
+    client = agent_setup
+    source = upsert(client, project_key="project-alpha", scope="Work").json()
+    existing = upsert(client, project_key="project-beta", request_id="new-destination", scope="Home").json()
+    destination = {"source_project_key": "project-alpha", "project_key": "project-beta"}
+    assert mutate(client, source, "transfer", **destination).status_code == 409
+    claimed = mutate(client, source, "claim").json()
+    assert mutate(client, source, "transfer", **destination).status_code == 409
+    assert mutate(client, claimed, "transfer", token="beta", **destination).status_code == 409
+    assert mutate(client, claimed, "transfer", thread_id="chat-b", **destination).status_code == 409
+    assert mutate(client, claimed, "transfer", token="other", **destination).status_code == 404
+    assert mutate(client, claimed, "transfer", **(destination | {"source_project_key": "wrong"})).status_code == 409
+    assert mutate(client, claimed, "transfer", **(destination | {"project_key": "project-alpha"})).status_code == 409
+    assert mutate(client, claimed, "transfer", **destination).status_code == 409
+
+    for allowlist in (["project-alpha"], ["project-beta"]):
+        db_session.get(AgentClient, "alpha").project_allowlist = allowlist
+        db_session.commit()
+        assert mutate(client, claimed, "transfer", work_key="different", **destination).status_code == 403
+    db_session.get(AgentClient, "alpha").project_allowlist = ["project-alpha", "project-beta"]
+    db_session.commit()
+
+    with monkeypatch.context() as clock:
+        clock.setattr(agent_work, "utc_now", lambda: claimed["lease_expires_at"])
+        assert mutate(client, claimed, "transfer", work_key="different", **destination).status_code == 409
+    assert client.get(f"{API}/{claimed['task']['id']}", headers=headers()).json() == claimed
+    assert client.get(f"{API}/{existing['task']['id']}", headers=headers()).json() == existing
+
+    moved = mutate(client, claimed, "transfer", work_key="different", **destination).json()
+    assert moved["task"] == claimed["task"]
+    assert moved["project_key"] == "project-beta"
+    assert moved["work_key"] == "different"
+    assert db_session.scalar(select(func.count(Task.id))) == 2

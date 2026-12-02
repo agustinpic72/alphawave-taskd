@@ -11,7 +11,7 @@ from taskd_client import TaskDClient, TaskDError
 STATES = ("backlog", "ready", "in_progress", "blocked", "needs_review", "done", "cancelled")
 REPORT_STATES = ("in_progress", "blocked", "needs_review", "ready")
 SCOPE_HELP = (
-    "Short TaskD UI category such as Work, Home, Personal, or Inbox (1–200 characters). "
+    "Short TaskD UI category such as Work, Home, or Inbox (1–200 characters). "
     "Put work details in acceptance criteria or task notes."
 )
 
@@ -83,14 +83,19 @@ def parser():
         const=[], default=argparse.SUPPRESS,
     )
 
+    transfer = commands.add_parser("transfer", help="Move claimed work to a different project")
+    transfer.add_argument("--source-project-key", required=True)
+    transfer.add_argument("--project-key", required=True, help="Destination project key")
+    transfer.add_argument("--work-key", help="Destination work key (defaults to the current work key)")
+
     discard_task = commands.add_parser("discard-task", help="Move a claimed card to TaskD trash")
     discard_task.add_argument("--reason", required=True)
 
-    for command in (upsert, claim, report, complete, edit, discard_task):
+    for command in (upsert, claim, report, complete, edit, transfer, discard_task):
         command.add_argument("--thread-id", required=True)
         command.add_argument("--request-id")
 
-    for command in (claim, report, complete, edit, discard_task):
+    for command in (claim, report, complete, edit, transfer, discard_task):
         command.add_argument("task_id")
         command.add_argument("--expected-revision", type=int, required=True)
 
@@ -109,7 +114,7 @@ def main():
     operation = args.pop("operation")
     try:
         client = TaskDClient()
-        if operation in {"claim", "complete", "report", "upsert", "edit"}:
+        if operation in {"claim", "complete", "report", "upsert", "edit", "transfer"}:
             result = client.mutate(operation, **args)
         elif operation == "discard-task":
             result = client.mutate("discard", **args)

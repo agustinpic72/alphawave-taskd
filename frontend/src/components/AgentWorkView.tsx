@@ -32,6 +32,7 @@ const eventLabels: Record<string, string> = {
   created: "Tarea creada",
   criteria_added: "Criterios agregados",
   thread_linked: "Hilo vinculado",
+  transferred: "Proyecto cambiado",
 };
 
 const dateFormat = new Intl.DateTimeFormat("es", {

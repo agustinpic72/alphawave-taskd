@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -25,6 +25,7 @@ from app.schemas.agent import (
     AgentState,
     AgentTaskList,
     AgentTaskRead,
+    AgentTransfer,
     AgentUpsert,
     AgentVersionedRequest,
 )
@@ -261,15 +262,23 @@ def write(
     try:
         lock_writes(db, client.user_id)
         client = authenticate(db, client.token_hash)
-        require_access(client, write=True, project_key=payload.project_key if isinstance(payload, AgentUpsert) else None)
+        project_key = payload.project_key if isinstance(payload, (AgentUpsert, AgentTransfer)) else None
+        require_access(client, write=True, project_key=project_key)
+        if isinstance(payload, AgentTransfer):
+            require_access(client, write=True, project_key=payload.source_project_key)
         previous = db.get(AgentOperation, (client.id, payload.request_id))
         if previous is not None:
             if previous.payload_hash != fingerprint:
                 raise HTTPException(409, "Request ID already used with a different payload.")
             if previous.task_id is None or previous.response is None:
                 raise HTTPException(410, "The task for this operation was permanently deleted.")
-            if client.project_allowlist is not None and previous.response["project_key"] not in client.project_allowlist:
-                raise HTTPException(403, "Agent credential does not permit this operation.")
+            require_access(client, write=True, project_key=previous.response["project_key"])
+            if client.project_allowlist is not None:
+                # A transfer may have moved this task beyond the scope of an older response.
+                current = db.get(AgentTask, previous.task_id)
+                if current is None:
+                    raise HTTPException(410, "The task for this operation was permanently deleted.")
+                require_access(client, write=True, project_key=current.project_key)
             return AgentTaskRead.model_validate(previous.response)
 
         now = utc_now()
@@ -475,6 +484,36 @@ def edit(
         work.blocker = None
         release_lease(work)
     _record(db, work, client, payload.thread_id, "edited", now, summary=", ".join(sorted(changes)))
+    return work, task
+
+
+def transfer(
+    db: Session, client: AgentClient, task_id: str, payload: AgentTransfer, now: str,
+) -> tuple[AgentTask, Task]:
+    work, task = _versioned_work(db, client, task_id, payload)
+    _require_claim(work, client, payload.thread_id, now)
+    if work.project_key != payload.source_project_key:
+        raise HTTPException(409, "Task is in a different source project.")
+    if work.project_key == payload.project_key:
+        raise HTTPException(409, "Destination project must differ from the source project.")
+
+    work_key = payload.work_key or work.work_key
+    if db.scalar(select(AgentTask.task_id).where(
+        AgentTask.user_id == client.user_id,
+        AgentTask.project_key == payload.project_key,
+        AgentTask.work_key == work_key,
+    )) is not None:
+        raise HTTPException(409, "Destination work key is already associated with another task.")
+
+    summary = f"{work.project_key}/{work.work_key} → {payload.project_key}/{work_key}"
+    result = db.execute(
+        update(AgentTask)
+        .where(AgentTask.task_id == task_id, AgentTask.revision == payload.expected_revision)
+        .values(project_key=payload.project_key, work_key=work_key)
+    )
+    if result.rowcount != 1:
+        raise HTTPException(409, "Agent task revision has changed.")
+    _record(db, work, client, payload.thread_id, "transferred", now, summary=summary)
     return work, task
 
 

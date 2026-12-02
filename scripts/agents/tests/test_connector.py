@@ -223,6 +223,34 @@ class ConnectorTests(unittest.TestCase):
         self.assertEqual(discard[1], PREFIX + "/tasks/task-1/discard")
         self.assertEqual(json.loads(discard[3])["reason"], "Duplicate")
 
+    def test_cli_transfer_replays_original_request_and_verifies_destination(self):
+        command = [
+            sys.executable, str(AGENT_DIR / "taskd_cli.py"),
+            "transfer", "task-1", "--expected-revision", "2", "--thread-id", "thread-1",
+            "--request-id", "move-request", "--source-project-key", "project-alpha",
+            "--project-key", "project-beta", "--work-key", "new-feature",
+        ]
+        self.server.responses.append(None)
+        uncertain = subprocess.run(command, capture_output=True, text=True, timeout=10)
+        self.assertEqual(uncertain.returncode, 2, uncertain.stderr)
+        self.assertEqual(json.loads(uncertain.stderr)["error"]["request_id"], "move-request")
+        original = self.server.calls[-1]
+        self.assertEqual(original[1], PREFIX + "/tasks/task-1/transfer")
+        self.assertEqual(json.loads(original[3]), {
+            "expected_revision": 2, "thread_id": "thread-1", "request_id": "move-request",
+            "source_project_key": "project-alpha", "project_key": "project-beta", "work_key": "new-feature",
+        })
+
+        confirmed = item(3, "in_progress", claim_thread_id="thread-1", project_key="project-beta", work_key="new-feature")
+        self.server.responses.extend([(200, {**confirmed, "work_key": "wrong"}), (200, confirmed)])
+        stopped = self.client.flush()
+        self.assertEqual(stopped["remaining"], 1)
+        self.assertEqual(stopped["stopped"]["code"], ProtocolError.code)
+        replay = self.client.flush()
+        self.assertEqual(replay["remaining"], 0)
+        self.assertEqual(replay["flushed"][0]["request_id"], "move-request")
+        self.assertEqual(self.server.calls[-2:], [original, original])
+
     def test_queue_replays_discard_and_requires_deleted_result(self):
         self.server.responses.append(None)
         with self.assertRaises(QueuedError):
@@ -316,6 +344,7 @@ class ConnectorTests(unittest.TestCase):
             (409, {}),
             None,
             (200, item(3, "ready")),
+            (200, item(4, "in_progress", claim_thread_id="thread-1", project_key="project-beta")),
             (200, item(5, "cancelled", task={"id": "task-1", "status": "deleted"})),
         ])
 
@@ -328,7 +357,8 @@ class ConnectorTests(unittest.TestCase):
                 available = {tool.name for tool in tools.tools}
                 self.assertEqual(available, {
                     "list_tasks", "search_existing_tasks", "get_task", "upsert_task", "claim_task", "report_task",
-                    "complete_task", "edit_task", "discard_task", "flush_outbox", "discard_outbox_request",
+                    "complete_task", "edit_task", "transfer_task", "discard_task", "flush_outbox",
+                    "discard_outbox_request",
                 })
                 upsert_tool = next(tool for tool in tools.tools if tool.name == "upsert_task")
                 scope_field = upsert_tool.input_schema["properties"]["scope"]
@@ -379,6 +409,16 @@ class ConnectorTests(unittest.TestCase):
                 self.assertIn("notes", body)
                 self.assertIsNone(body["notes"])
                 self.assertNotIn("next_step", body)
+
+                moved = await client.call_tool("transfer_task", {
+                    **args, "expected_revision": 3, "request_id": "transfer-mcp",
+                    "source_project_key": "project-alpha", "project_key": "project-beta",
+                })
+                self.assertFalse(moved.is_error)
+                self.assertEqual(moved.structured_content["project_key"], "project-beta")
+                body = json.loads(self.server.calls[-1][3])
+                self.assertEqual(body["source_project_key"], "project-alpha")
+                self.assertNotIn("work_key", body)
 
                 discarded = await client.call_tool("discard_task", {
                     **args, "expected_revision": 4, "request_id": "discard-mcp", "reason": "Obsolete",

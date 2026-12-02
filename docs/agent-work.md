@@ -38,17 +38,20 @@ python3 scripts/agents/taskd_cli.py list --project-key alphawave-taskd
 | `report` | `report_task` | Write progress, a blocker, or a handoff |
 | `complete` | `complete_task` | Record completion against the acceptance criteria with evidence |
 | `edit` | `edit_task` | Edit a claimed card; omitted fields stay unchanged |
+| `transfer` | `transfer_task` | Move claimed work to another project, preserving the card and lease |
 | `discard-task` | `discard_task` | Move a claimed card to local trash with an audit reason |
 | `flush` | `flush_outbox` | Replay queued requests in arrival order |
 | `discard` | `discard_outbox_request` | Drop a reviewed local entry using its request ID |
 
 Use `catalog --q` to look for existing cards before creating work. Use the returned `next_offset` to page through results. Project-scoped credentials see managed work in their allowed projects. Adoption of an unmanaged card requires a credential with access across the owner's TaskD projects.
 
-Use the canonical `project_key` from repository instructions, an existing linked TaskD record, or explicit user context. The `scope` field labels the card in the TaskD UI. Use a short category such as Work, Home, Personal, or Inbox and put work details in acceptance criteria or task notes.
+Use the canonical `project_key` from repository instructions, an existing linked TaskD record, or explicit user context. The `scope` field labels the card in the TaskD UI. Use a short category such as Work, Home, or Inbox and put work details in acceptance criteria or task notes.
 
 TaskD assigns a revision to the record. Use the current revision and the claiming thread ID to report or complete. A subsequent chat can link to the same canonical task and may take over only when the API permits a new claim.
 
 `edit_task` accepts a `changes` object containing title, scope, priority_label, notes, next_step, acceptance_criteria, or execution_state (`ready`/`backlog`). Explicit null clears notes, next_step, or priority; `[]` clears criteria. Setting execution_state releases the claim. Local title, scope and priority edits survive Trello synchronization while preserving the original card/board IDs. Use backlog for deferred work; a stored idea does not authorize execution.
+
+`transfer_task` moves an existing managed card from `source_project_key` to the destination `project_key`. It requires the current revision, an active claim held by the calling credential and thread, and write access to both projects. Omit `work_key` to keep the current key. An occupied destination pair causes a conflict. The transfer records an event and keeps the card ID, scope, source, history, linked threads, and active lease. The HTTP operation is `POST /api/agent/v1/tasks/{task_id}/transfer` with these fields plus `expected_revision`, `thread_id`, and `request_id`. On replay, the credential still needs access to both projects and the card's current project.
 
 `discard_task` requires a reason, records `cancelled`, and retains the card in local trash. It does not archive or delete anything in Trello. The retained per-user row prevents synchronization from recreating it; restoring it through TaskD returns it to ready. Do not confuse this operation with discarding an outbox request.
 
