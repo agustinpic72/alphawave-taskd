@@ -754,7 +754,11 @@ export function App() {
     () => new Map(incompleteDetailsFilter?.tasks.map((task) => [task.id, task.missing_fields.length]) ?? []),
     [incompleteDetailsFilter],
   );
-  const todayCount = todayPlan.groups.reduce((total, group) => total + group.items.length, 0);
+  const todoFocus = !query.trim() && !activeBoardId && !incompleteDetailsFilter ? nowPlan.recommended[0] : undefined;
+  const todayCount = todayPlan.groups.reduce(
+    (total, group) => total + (isPlanningStatusGroup(group.key) ? 0 : group.items.length),
+    0,
+  );
   const nowCount = nowPlan.recommended.length + nowPlan.afterwards.length;
   const pendingReminderCount = reminders.filter((reminder) => reminder.status === "pending").length;
   const briefingCount = briefingStatus?.today_sent ? 1 : 0;
@@ -1573,6 +1577,19 @@ export function App() {
                 </button>
               </form>
             </section>
+
+            {todoFocus ? (
+              <section className="todo-focus" aria-labelledby="todo-focus-heading">
+                <div>
+                  <h2 id="todo-focus-heading">Siguiente acción recomendada</h2>
+                  <p className="todo-focus-title">{todoFocus.task.title}</p>
+                  <p>{todoFocus.next_step?.trim() || todoFocus.reason}</p>
+                </div>
+                <button className="secondary-action" type="button" onClick={() => setView("now")}>
+                  Ver Ahora
+                </button>
+              </section>
+            ) : null}
 
             {attentionTasks.length ? (
               <TaskSection title="Requiere atención">
@@ -5583,6 +5600,18 @@ function ReminderView({
   );
 }
 
+function isPlanningStatusGroup(groupKey: string) {
+  return groupKey === "agent_work" || groupKey === "waiting";
+}
+
+function DeferredPlanningNote({ count = 0 }: { count?: number }) {
+  return count > 0 ? (
+    <p className="plan-deferred">
+      {count === 1 ? "1 tarea pospuesta sigue en TODO." : `${count} tareas pospuestas siguen en TODO.`}
+    </p>
+  ) : null;
+}
+
 function PlanTodayView({
   plan,
   selectedId,
@@ -5602,7 +5631,7 @@ function PlanTodayView({
   weekendMode: WeekendModeContext;
   trelloLinkInfoForTask?: (task: Task) => TrelloTaskLinkInfo;
 }) {
-  if (plan.groups.length === 0) {
+  if (plan.groups.length === 0 && !plan.deferred_count) {
     return (
       <TaskSection title="Hoy">
         <div className="empty">No hay tareas activas para planificar.</div>
@@ -5626,19 +5655,24 @@ function PlanTodayView({
               <h3>{group.title}</h3>
               {group.summary ? <span>{group.summary}</span> : null}
             </div>
-            <PlanItemList
-              items={group.items}
-              selectedId={selectedId}
-              onSelect={onSelect}
-              onComplete={onComplete}
-              onDelete={onDelete}
-              exitIntentById={exitIntentById}
-              weekendMode={weekendMode}
-              trelloLinkInfoForTask={trelloLinkInfoForTask}
-            />
+            {isPlanningStatusGroup(group.key) ? (
+              <PlanStatusList items={group.items} />
+            ) : (
+              <PlanItemList
+                items={group.items}
+                selectedId={selectedId}
+                onSelect={onSelect}
+                onComplete={onComplete}
+                onDelete={onDelete}
+                exitIntentById={exitIntentById}
+                weekendMode={weekendMode}
+                trelloLinkInfoForTask={trelloLinkInfoForTask}
+              />
+            )}
           </div>
         ))}
       </div>
+      <DeferredPlanningNote count={plan.deferred_count} />
     </section>
   );
 }
@@ -5668,7 +5702,7 @@ function PlanNowView({
       <div className="section-heading">
         <div>
           <h2>Ahora</h2>
-          {plan.summary ? <p>{plan.summary}</p> : null}
+          {!primary && plan.summary ? <p>{plan.summary}</p> : null}
         </div>
       </div>
       {plan.warnings?.length ? <div className="notice">{plan.warnings.join(" ")}</div> : null}
@@ -5690,6 +5724,21 @@ function PlanNowView({
             <div className="empty">No hay una próxima acción clara.</div>
           )}
         </div>
+        {plan.afterwards.length ? (
+          <div className="plan-group">
+            <h3>Después</h3>
+            <PlanItemList
+              items={plan.afterwards}
+              selectedId={selectedId}
+              onSelect={onSelect}
+              onComplete={onComplete}
+              onDelete={onDelete}
+              exitIntentById={exitIntentById}
+              weekendMode={weekendMode}
+              trelloLinkInfoForTask={trelloLinkInfoForTask}
+            />
+          </div>
+        ) : null}
         <div className="plan-group" data-testid="now-alternatives">
           <h3>Alternativas</h3>
           {plan.alternatives?.length ? (
@@ -5705,35 +5754,66 @@ function PlanNowView({
             <div className="empty">Sin alternativas claras.</div>
           )}
         </div>
-        {plan.afterwards.length ? (
-          <div className="plan-group">
-          <h3>Después</h3>
-          <PlanItemList
-            items={plan.afterwards}
-            selectedId={selectedId}
-            onSelect={onSelect}
-            onComplete={onComplete}
-            onDelete={onDelete}
-            exitIntentById={exitIntentById}
-            weekendMode={weekendMode}
-            trelloLinkInfoForTask={trelloLinkInfoForTask}
-          />
+        {plan.delegated?.length ? (
+          <div className="plan-group" data-testid="now-delegated">
+            <h3>En curso por agentes</h3>
+            <PlanStatusList items={plan.delegated} />
+          </div>
+        ) : null}
+        {plan.waiting?.length ? (
+          <div className="plan-group" data-testid="now-waiting">
+            <h3>En espera</h3>
+            <PlanStatusList items={plan.waiting} />
           </div>
         ) : null}
         {plan.avoid.length ? (
           <div className="plan-group">
-          <h3>Evitar ahora</h3>
-          <PlanItemList
-            items={plan.avoid}
-            selectedId={selectedId}
-            onSelect={onSelect}
-            weekendMode={weekendMode}
-            trelloLinkInfoForTask={trelloLinkInfoForTask}
-          />
+            <h3>Evitar ahora</h3>
+            <PlanItemList
+              items={plan.avoid}
+              selectedId={selectedId}
+              onSelect={onSelect}
+              weekendMode={weekendMode}
+              trelloLinkInfoForTask={trelloLinkInfoForTask}
+            />
           </div>
         ) : null}
       </div>
+      <DeferredPlanningNote count={plan.deferred_count} />
     </section>
+  );
+}
+
+function PlanStatusList({ items }: { items: PlanItem[] }) {
+  return (
+    <div className="plan-item-list">
+      {items.map((item) => (
+        <article className="plan-item-reason plan-status-item" key={item.task.id}>
+          <div className="plan-status-heading">
+            <strong>{item.task.title}</strong>
+            <span>{item.task.scope}</span>
+          </div>
+          <PlanItemDetail item={item} status />
+        </article>
+      ))}
+    </div>
+  );
+}
+
+function PlanItemDetail({ item, status = false }: { item: PlanItem; status?: boolean }) {
+  const nextStep = item.next_step?.trim();
+  const repeatsStep = nextStep && [nextStep, `Siguiente paso: ${nextStep}`, `Revisión pendiente: ${nextStep}`].includes(item.reason.trim());
+  const reason = repeatsStep ? null : <span>{item.reason}</span>;
+  let stepLabel = "Siguiente paso";
+  if (status) {
+    stepLabel = item.activity_state === "running" ? "Próximo paso del agente" : "Seguimiento previsto";
+  }
+  return (
+    <>
+      {status ? reason : null}
+      {nextStep ? <span className="plan-next-step">{stepLabel} · {nextStep}</span> : null}
+      {status ? null : reason}
+    </>
   );
 }
 
@@ -5808,12 +5888,14 @@ function PlanItemCard({
         trelloLinkInfoForTask={trelloLinkInfoForTask}
       />
       <div className="plan-item-reason">
-        <span>{item.reason}</span>
-        <div>
-          {item.priority?.priority_band ? <strong>{priorityBandLabel(item.priority.priority_band)}</strong> : null}
-          {task.estimated_minutes ? <strong>{task.estimated_minutes} min</strong> : null}
-          {task.context_bucket ? <strong>{contextLabel(task.context_bucket)}</strong> : null}
-        </div>
+        <PlanItemDetail item={item} />
+        {item.priority?.priority_band || task.estimated_minutes || task.context_bucket ? (
+          <div className="plan-item-meta">
+            {item.priority?.priority_band ? <strong>{priorityBandLabel(item.priority.priority_band)}</strong> : null}
+            {task.estimated_minutes ? <strong>{task.estimated_minutes} min</strong> : null}
+            {task.context_bucket ? <strong>{contextLabel(task.context_bucket)}</strong> : null}
+          </div>
+        ) : null}
       </div>
     </article>
   );
@@ -8797,7 +8879,7 @@ function SortProposalModal({
                     {item.scope} · {priorityBandLabel(item.priority?.priority_band)} · score {Math.round(item.score)}
                     {item.old_index !== item.new_index ? ` · #${item.old_index} → #${item.new_index}` : " · se queda"}
                   </span>
-                  <p>{item.priority?.summary || item.reason}</p>
+                  <p>{item.reason || item.priority?.summary}</p>
                   {item.priority?.factors?.length ? (
                     <div className="priority-factor-strip" aria-label="Factores principales">
                       {item.priority.factors.slice(0, 3).map((factor) => (

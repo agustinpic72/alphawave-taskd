@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel
 
+from app.schemas.agent import AgentState
 from app.schemas.tasks import TaskRead
 
 
@@ -26,6 +29,9 @@ class PlanItem(BaseModel):
     task: TaskRead
     reason: str
     priority: PriorityExplanation | None = None
+    next_step: str | None = None
+    execution_state: AgentState | None = None
+    activity_state: Literal["idle", "running", "stale"] | None = None
 
 
 class PlanGroup(BaseModel):
@@ -45,6 +51,7 @@ class PlanRecommendation(BaseModel):
 
 class TodayPlan(BaseModel):
     groups: list[PlanGroup]
+    deferred_count: int = 0
     summary: str = ""
     recommendations: list[PlanRecommendation] = []
     warnings: list[str] = []
@@ -54,6 +61,9 @@ class NowPlan(BaseModel):
     recommended: list[PlanItem]
     afterwards: list[PlanItem]
     avoid: list[PlanItem]
+    delegated: list[PlanItem] = []
+    waiting: list[PlanItem] = []
+    deferred_count: int = 0
     summary: str = ""
     alternatives: list[PlanRecommendation] = []
     warnings: list[str] = []

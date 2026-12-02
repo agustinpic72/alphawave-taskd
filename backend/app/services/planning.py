@@ -1,15 +1,19 @@
 import json
 import math
+from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Literal
 from zoneinfo import ZoneInfo
 
+from sqlalchemy import and_, select
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.models.agent import AgentTask
 from app.models.confirmations import PendingConfirmation
 from app.models.tasks import Task
 from app.schemas.planning import InboxSuggestion, InboxSuggestions, NowPlan, PlanGroup, PlanItem, PlanRecommendation, PriorityExplanation, PriorityFactor, SortProposal, SortProposalItem, TodayPlan
-from app.services import confirmations
+from app.services import agent_work, confirmations
 from app.services import settings_service
 from app.services.classification import classify_task_title
 from app.services.tasks import list_tasks, reorder_tasks
@@ -25,6 +29,8 @@ GROUP_TITLES = {
     "inbox": "Inbox por procesar",
     "attention": "Requiere atención",
     "perpetual": "Perpetuas / seguimiento",
+    "agent_work": "En curso por agentes",
+    "waiting": "En espera",
 }
 
 SUPPORTED_PRIORITY_CRITERIA = tuple(settings_service.DEFAULT_PRIORITY_CRITERIA.keys())
@@ -32,11 +38,16 @@ SUPPORTED_PRIORITY_CRITERIA = tuple(settings_service.DEFAULT_PRIORITY_CRITERIA.k
 
 def today_plan(db: Session, *, user_id: str | None = None) -> TodayPlan:
     priority_config = settings_service.priority_settings(db, user_id=user_id)
+    candidates = _planning_candidates(db, user_id=user_id)
     groups: dict[str, list[PlanItem]] = {key: [] for key in GROUP_TITLES}
-    for task in _eligible_tasks(db, user_id=user_id):
+    for task in candidates.actionable:
+        work = candidates.work_by_task.get(task.id)
         key = _group_key(task)
-        explanation = score_task(task, priority_config)
-        groups[key].append(PlanItem(task=task, reason=explanation.summary or _reason(task, key), priority=explanation))
+        if work and work.execution_state == "needs_review" and key not in {"inbox", "attention", "perpetual"}:
+            key = "review"
+        groups[key].append(_plan_item(task, priority_config, work=work))
+    groups["agent_work"] = candidates.delegated
+    groups["waiting"] = candidates.waiting
     plan_groups = [
         PlanGroup(
             key=key,
@@ -59,7 +70,8 @@ def today_plan(db: Session, *, user_id: str | None = None) -> TodayPlan:
     ]
     return TodayPlan(
         groups=plan_groups,
-        summary=_today_summary(plan_groups),
+        deferred_count=candidates.deferred_count,
+        summary=_today_summary(plan_groups, candidates.deferred_count),
         recommendations=recommendations,
         warnings=_planning_warnings(plan_groups),
     )
@@ -67,20 +79,28 @@ def today_plan(db: Session, *, user_id: str | None = None) -> TodayPlan:
 
 def now_plan(db: Session, *, user_id: str | None = None) -> NowPlan:
     priority_config = settings_service.priority_settings(db, user_id=user_id)
-    eligible = _eligible_tasks(db, user_id=user_id)
-    active = [task for task in eligible if task.scope != "Inbox"]
+    candidates = _planning_candidates(db, user_id=user_id)
+    active = [task for task in candidates.actionable if task.scope != "Inbox"]
     sorted_tasks = sorted(active, key=lambda task: _now_sort_key(task, priority_config), reverse=True)
-    recommended = [_plan_item(task, priority_config, mode="now") for task in sorted_tasks[:1]]
-    afterwards = [_plan_item(task, priority_config, mode="now") for task in sorted_tasks[1:3]]
-    avoid_tasks = [task for task in list_tasks(db, user_id=user_id) if _is_snoozed(task) or task.scope == "Inbox"][:3]
-    avoid = [PlanItem(task=task, reason="está snoozeada o necesita clasificación") for task in avoid_tasks]
-    inbox_count = sum(1 for task in eligible if task.scope == "Inbox")
-    alternatives = _now_alternatives(active, priority_config, inbox_count)
+    items = [
+        _plan_item(task, priority_config, work=candidates.work_by_task.get(task.id), mode="now")
+        for task in sorted_tasks[:3]
+    ]
+    recommended, afterwards = items[:1], items[1:]
+    avoid = [
+        PlanItem(task=task, reason="está snoozeada o necesita clasificación")
+        for task in candidates.avoid[:3]
+    ]
+    inbox_count = sum(1 for task in candidates.actionable if task.scope == "Inbox")
+    alternatives = _now_alternatives(active, priority_config, inbox_count, candidates.work_by_task)
     return NowPlan(
         recommended=recommended,
         afterwards=afterwards,
         avoid=avoid,
-        summary=_now_summary(recommended, alternatives, inbox_count),
+        delegated=candidates.delegated,
+        waiting=candidates.waiting,
+        deferred_count=candidates.deferred_count,
+        summary=_now_summary(recommended, alternatives, inbox_count, candidates),
         alternatives=alternatives,
         warnings=_now_warnings(active),
     )
@@ -112,8 +132,9 @@ def inbox_suggestions(db: Session, *, user_id: str | None = None) -> InboxSugges
 
 def propose_sort(db: Session, *, source: str = "ui", chat_id: str | None = None, user_id: str | None = None) -> SortProposal:
     priority_config = settings_service.priority_settings(db, user_id=user_id)
-    active_tasks = list_tasks(db, user_id=user_id)
-    sortable = _sortable_tasks(active_tasks)
+    candidates = _planning_candidates(db, user_id=user_id)
+    active_tasks = candidates.tasks
+    sortable = [task for task in candidates.actionable if task.task_kind == "normal"]
     tasks = sorted(sortable, key=lambda task: _score(task, priority_config), reverse=True)
     sorted_ids = {task.id for task in tasks}
     task_ids = [task.id for task in tasks] + [task.id for task in active_tasks if task.id not in sorted_ids]
@@ -134,7 +155,7 @@ def propose_sort(db: Session, *, source: str = "ui", chat_id: str | None = None,
             title=task.title,
             scope=task.scope,
             score=(explanation := score_task(task, priority_config)).score,
-            reason=explanation.summary,
+            reason=_action_reason(task, candidates.work_by_task.get(task.id), explanation),
             priority=explanation,
         )
         for index, task in enumerate(tasks, start=1)
@@ -168,39 +189,117 @@ def apply_sort(db: Session, confirmation_id: str, *, user_id: str | None = None)
     return tasks
 
 
-def _eligible_tasks(db: Session, *, user_id: str | None = None) -> list[Task]:
-    return [task for task in list_tasks(db, user_id=user_id) if not _is_snoozed(task) and task.trello_state not in ("completed", "ignored")]
+@dataclass
+class PlanningCandidates:
+    tasks: list[Task]
+    work_by_task: dict[str, AgentTask]
+    actionable: list[Task] = field(default_factory=list)
+    delegated: list[PlanItem] = field(default_factory=list)
+    waiting: list[PlanItem] = field(default_factory=list)
+    avoid: list[Task] = field(default_factory=list)
+    deferred_count: int = 0
 
 
-def _sortable_tasks(tasks: list[Task]) -> list[Task]:
-    return [
-        task
-        for task in tasks
-        if task.task_kind == "normal"
-        and not _is_snoozed(task)
-        and task.trello_state not in ("completed", "ignored")
+def _planning_candidates(db: Session, *, user_id: str | None = None) -> PlanningCandidates:
+    tasks = list_tasks(db, user_id=user_id)
+    statement = (
+        select(AgentTask)
+        .join(Task, and_(Task.id == AgentTask.task_id, Task.user_id == AgentTask.user_id))
+        .where(Task.status == "active")
+    )
+    if user_id:
+        statement = statement.where(AgentTask.user_id == user_id)
+    result = PlanningCandidates(tasks, {work.task_id: work for work in db.scalars(statement)})
+    now = agent_work.utc_now()
+    for task in tasks:
+        work = result.work_by_task.get(task.id)
+        snoozed = _is_snoozed(task)
+        available = not snoozed and task.trello_state not in {"completed", "ignored"}
+        if work is None:
+            if available:
+                result.actionable.append(task)
+            if snoozed or task.scope == "Inbox":
+                result.avoid.append(task)
+            continue
+        if work.execution_state in {"done", "cancelled"}:
+            continue
+        if not available:
+            if snoozed and work.execution_state in {"ready", "needs_review"} and not agent_work.has_active_lease(work, now):
+                result.avoid.append(task)
+            continue
+        if agent_work.has_active_lease(work, now):
+            result.delegated.append(_status_item(task, work, "running", "Un agente tiene esta tarea en curso."))
+        elif work.execution_state == "in_progress":
+            result.waiting.append(
+                _status_item(task, work, "stale", "El plazo de la asignación del agente venció. Revisá el estado.")
+            )
+        elif work.execution_state == "blocked":
+            result.waiting.append(_status_item(task, work, "idle", work.blocker or "Está bloqueada."))
+        elif work.execution_state == "backlog":
+            result.deferred_count += 1
+        elif work.execution_state in {"ready", "needs_review"}:
+            result.actionable.append(task)
+            if task.scope == "Inbox":
+                result.avoid.append(task)
+    return result
+
+
+def _status_item(
+    task: Task,
+    work: AgentTask,
+    activity_state: Literal["idle", "running", "stale"],
+    reason: str,
+    priority: PriorityExplanation | None = None,
+) -> PlanItem:
+    return PlanItem(
+        task=task,
+        reason=reason,
+        next_step=work.next_step,
+        execution_state=work.execution_state,
+        activity_state=activity_state,
+        priority=priority,
+    )
+
+
+def _today_summary(groups: list[PlanGroup], deferred_count: int) -> str:
+    actionable = [group for group in groups if group.key not in {"agent_work", "waiting"}]
+    parts = [
+        f"{len(group.items)} {group.title.lower()}"
+        for group in actionable
+        if group.key in {"overdue", "today", "quick_wins", "deep_work", "inbox"}
     ]
+    if actionable and not parts:
+        parts.append(f"{sum(len(group.items) for group in actionable)} tareas para planificar")
+    parts.extend(
+        f"{len(group.items)} {group.title.lower()}" for group in groups if group.key in {"agent_work", "waiting"}
+    )
+    if deferred_count:
+        parts.append(f"{deferred_count} en backlog")
+    return " · ".join(parts) if parts else "No hay tareas activas para planificar."
 
 
-def _today_summary(groups: list[PlanGroup]) -> str:
-    if not groups:
-        return "No hay tareas activas para planificar."
-    parts = [f"{len(group.items)} {group.title.lower()}" for group in groups if group.key in {"overdue", "today", "quick_wins", "deep_work", "inbox"}]
-    return " · ".join(parts) if parts else f"{sum(len(group.items) for group in groups)} tareas activas."
-
-
-def _now_summary(recommended: list[PlanItem], alternatives: list[PlanRecommendation], inbox_count: int) -> str:
+def _now_summary(
+    recommended: list[PlanItem],
+    alternatives: list[PlanRecommendation],
+    inbox_count: int,
+    candidates: PlanningCandidates,
+) -> str:
     if recommended:
-        return f"Siguiente acción: {recommended[0].task.title}."
+        item = recommended[0]
+        if item.execution_state == "needs_review":
+            return f"Pendiente de tu revisión: {item.task.title}."
+        return f"Siguiente acción: {item.task.title}."
     if inbox_count:
         return f"No hay una tarea clara fuera de Inbox. Procesá Inbox: {inbox_count} pendiente{'' if inbox_count == 1 else 's'}."
     if alternatives:
         return alternatives[0].reason
+    if candidates.delegated or candidates.waiting or candidates.deferred_count:
+        return "No hay una tarea disponible para hacer ahora."
     return "No hay tareas activas para planificar."
 
 
 def _planning_warnings(groups: list[PlanGroup]) -> list[str]:
-    items = [item for group in groups for item in group.items]
+    items = [item for group in groups if group.key not in {"agent_work", "waiting"} for item in group.items]
     missing = [item for item in items if item.priority and item.priority.warnings]
     return ["Faltan detalles para priorizar mejor."] if missing else []
 
@@ -213,13 +312,19 @@ def _now_warnings(tasks: list[Task]) -> list[str]:
 
 
 def _top_today_items(groups: list[PlanGroup], *, limit: int) -> list[PlanItem]:
-    ordered: list[PlanItem] = []
-    for key in ("overdue", "today", "blocking", "deep_work", "quick_wins"):
-        ordered.extend(item for group in groups if group.key == key for item in group.items)
+    ordered = [
+        item
+        for group in groups
+        for item in group.items
+        if group.key in {"overdue", "today", "blocking", "deep_work", "quick_wins"}
+        or (group.key == "review" and item.execution_state == "needs_review")
+    ]
     return sorted(ordered, key=lambda item: _plan_sort_key(item.task, item.priority), reverse=True)[:limit]
 
 
-def _now_alternatives(tasks: list[Task], priority_config: dict | None, inbox_count: int) -> list[PlanRecommendation]:
+def _now_alternatives(
+    tasks: list[Task], priority_config: dict | None, inbox_count: int, work_by_task: dict[str, AgentTask]
+) -> list[PlanRecommendation]:
     alternatives: list[PlanRecommendation] = []
     quick = _first_matching(tasks, priority_config, lambda task: task.effort_bucket == "quick" or (task.estimated_minutes or 9999) <= 30)
     deep = _first_matching(tasks, priority_config, lambda task: task.effort_bucket == "deep" or (task.estimated_minutes or 0) >= 60)
@@ -230,7 +335,7 @@ def _now_alternatives(tasks: list[Task], priority_config: dict | None, inbox_cou
         ("low_focus", "sin foco", low_focus),
     ):
         if task:
-            item = _plan_item(task, priority_config, mode="now")
+            item = _plan_item(task, priority_config, work=work_by_task.get(task.id), mode="now")
             alternatives.append(
                 PlanRecommendation(
                     kind=kind,
@@ -309,9 +414,22 @@ def _group_key(task: Task) -> str:
     return "quick_wins"
 
 
-def _plan_item(task: Task, priority_config: dict | None, *, mode: str = "today") -> PlanItem:
+def _action_reason(task: Task, work: AgentTask | None, explanation: PriorityExplanation) -> str:
+    if work and work.execution_state == "needs_review":
+        return f"Revisión pendiente: {work.next_step}" if work.next_step else "Revisá el trabajo pendiente."
+    if work and work.next_step:
+        return f"Siguiente paso: {work.next_step}"
+    return explanation.summary or _reason(task, _group_key(task))
+
+
+def _plan_item(
+    task: Task, priority_config: dict | None, *, work: AgentTask | None = None, mode: str = "today"
+) -> PlanItem:
     explanation = score_task(task, priority_config, mode=mode)
-    return PlanItem(task=task, reason=explanation.summary or _reason(task, _group_key(task)), priority=explanation)
+    reason = _action_reason(task, work, explanation)
+    if work:
+        return _status_item(task, work, "idle", reason, explanation)
+    return PlanItem(task=task, reason=reason, priority=explanation)
 
 
 def _score(task: Task, priority_config: dict | None = None, *, mode: str = "today") -> float:
