@@ -34,6 +34,39 @@ export type Task = {
   deleted_at: string | null;
 };
 
+export type AgentExecutionState = "backlog" | "ready" | "in_progress" | "blocked" | "needs_review" | "done";
+
+export type AgentWorkEvent = {
+  id: string;
+  client_id: string;
+  thread_id: string;
+  event_type: string;
+  summary: string | null;
+  evidence: string[];
+  state: AgentExecutionState;
+  created_at: string;
+};
+
+export type AgentWorkItem = {
+  task: Task;
+  project_key: string;
+  work_key: string;
+  execution_state: AgentExecutionState;
+  next_step: string | null;
+  acceptance_criteria: string[];
+  blocker: string | null;
+  revision: number;
+  last_progress_at: string | null;
+  last_seen_at: string;
+  claim_client_id: string | null;
+  claim_thread_id: string | null;
+  lease_expires_at: string | null;
+  activity_state: "idle" | "running" | "stale";
+  remote_status: "pending" | "completed" | null;
+  threads: Array<{ thread_id: string; title: string | null }>;
+  events: AgentWorkEvent[];
+};
+
 export type TaskPatch = Partial<
   Pick<
     Task,
@@ -678,6 +711,10 @@ export function login(email: string, password: string) {
 
 export function logout() {
   return request<{ status: string }>("/api/auth/logout", { method: "POST" }).finally(() => setCsrfToken(null));
+}
+
+export function fetchAgentWork(signal?: AbortSignal) {
+  return request<{ tasks: AgentWorkItem[] }>("/api/agent-work", { signal });
 }
 
 export function fetchTasks(status = "active", q = "", scope = "") {

@@ -1,3 +1,4 @@
+import { AgentWorkView } from "./components/AgentWorkView";
 import { TrelloBoardFilter } from "./components/TrelloBoardFilter";
 import {
   closestCenter,
@@ -156,7 +157,7 @@ import { TimezoneCombobox, formatTimezoneLabel } from "./components/TimezoneComb
 import { OpenAIModelCombobox } from "./components/OpenAIModelCombobox";
 import { TimeField } from "./components/TimeField";
 
-type View = "todo" | "today" | "now" | "completed" | "trash" | "reminders" | "confirmations" | "briefing" | "settings";
+type View = "todo" | "today" | "now" | "agents" | "completed" | "trash" | "reminders" | "confirmations" | "briefing" | "settings";
 type ToastKind = "success" | "info" | "warning" | "error" | "loading";
 type ToastMessage = {
   id: string;
@@ -1295,7 +1296,8 @@ export function App() {
       coordinateGetter: sortableKeyboardCoordinates,
     }),
   );
-  const shellClassName = ["app-shell", view === "settings" ? "settings-shell" : "", weekendMode.active ? "app-weekend-mode" : ""]
+  const agentsView = view === "agents";
+  const shellClassName = ["app-shell", view === "settings" ? "settings-shell" : "", agentsView ? "agents-shell" : "", weekendMode.active ? "app-weekend-mode" : ""]
     .filter(Boolean)
     .join(" ");
   const showWeekendBanner = weekendMode.active && weekendBannerViews.includes(view);
@@ -1359,7 +1361,7 @@ export function App() {
               <h1>TODO</h1>
             </div>
           </button>
-          {view !== "settings" ? (
+          {view !== "settings" && !agentsView ? (
             <div className="topbar-actions">
               {view !== "todo" ? <div className="searchbox">
                 <Search size={17} aria-hidden="true" />
@@ -1416,7 +1418,10 @@ export function App() {
         {view !== "settings" ? (
           <PrimaryNav
             view={view}
-            onChange={setView}
+            onChange={(nextView) => {
+              if (nextView === "agents") setSelectedId(null);
+              setView(nextView);
+            }}
             todoCount={tasks.length}
             todayCount={todayCount}
             nowCount={nowCount}
@@ -1429,6 +1434,8 @@ export function App() {
           </div>
         ) : null}
         {showWeekendBanner ? <WeekendModeBanner weekendMode={weekendMode} onConfigure={openWeekendSettings} /> : null}
+
+        {agentsView ? <AgentWorkView /> : null}
 
         {view === "todo" ? (
           <>
@@ -1764,7 +1771,7 @@ export function App() {
         ) : null}
       </section>
 
-        {view !== "settings" ? (
+        {view !== "settings" && !agentsView ? (
         <DetailPanel
           task={selectedTask}
           priorityExplanation={selectedTask ? priorityExplanationByTaskId.get(selectedTask.id) ?? null : null}
@@ -5774,6 +5781,7 @@ function PrimaryNav({
       <PrimaryNavButton active={view === "todo"} onClick={() => onChange("todo")} label="TODO" count={todoCount} />
       <PrimaryNavButton active={view === "today"} onClick={() => onChange("today")} label="Hoy" count={todayCount} />
       <PrimaryNavButton active={view === "now"} onClick={() => onChange("now")} label="Ahora" count={nowCount} />
+      <PrimaryNavButton active={view === "agents"} onClick={() => onChange("agents")} label="Agentes" />
     </nav>
   );
 }
@@ -5787,12 +5795,12 @@ function PrimaryNavButton({
   active: boolean;
   onClick: () => void;
   label: string;
-  count: number;
+  count?: number;
 }) {
   return (
-    <button className={active ? "primary-tab active" : "primary-tab"} onClick={onClick} type="button">
+    <button className={active ? "primary-tab active" : "primary-tab"} onClick={onClick} type="button" aria-current={active ? "page" : undefined}>
       <span>{label}</span>
-      <strong>{count}</strong>
+      {count === undefined ? null : <strong>{count}</strong>}
     </button>
   );
 }
