@@ -42,6 +42,24 @@ def ensure_schema() -> None:
     if not settings.database_url.startswith("sqlite"):
         return
     with engine.begin() as connection:
+        agent_columns = {
+            "agent_tasks": {
+                "continuity": "JSON",
+                "continuity_stale": "BOOLEAN NOT NULL DEFAULT 0",
+                "continuity_updated_at": "TEXT",
+                "continuity_revision": "INTEGER",
+                "continuity_thread_id": "TEXT",
+                "next_action_owner": "TEXT",
+                "waiting_for": "TEXT",
+            },
+            "agent_events": {"coherence_note": "TEXT"},
+        }
+        for table, additions in agent_columns.items():
+            existing = {row[1] for row in connection.execute(text(f"PRAGMA table_info({table})"))}
+            if existing:
+                for column, column_type in additions.items():
+                    if column not in existing:
+                        connection.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {column_type}"))
         owner_id = "local-owner"
         user_columns = {
             row[1]

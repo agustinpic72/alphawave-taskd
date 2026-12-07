@@ -32,9 +32,11 @@ python3 scripts/agents/taskd_cli.py list --project-key alphawave-taskd
 | --- | --- | --- |
 | `list` | `list_tasks` | Filter by project, thread, or execution state |
 | `catalog` | `search_existing_tasks` | Search existing cards before creating or adopting work |
-| `get` | `get_task` | Read a card by its actual TaskD ID |
+| `get` | `get_task` | Read a card, its claim, continuity, provenance, and coherence warnings |
+| `history` | `get_task_history` | Read events by revision with cursor pagination |
 | `upsert` | `upsert_task` | Create or attach a thread under a stable project and work key |
 | `claim` | `claim_task` | Acquire a lease using the current revision |
+| `update` | `update_task` | Save card edits, execution state, and a continuity checkpoint together |
 | `report` | `report_task` | Write progress, a blocker, or a handoff |
 | `complete` | `complete_task` | Record completion against the acceptance criteria with evidence |
 | `edit` | `edit_task` | Edit a claimed card; omitted fields stay unchanged |
@@ -49,6 +51,25 @@ Use the canonical `project_key` from repository instructions, an existing linked
 
 TaskD assigns a revision to the record. Use the current revision and the claiming thread ID to report or complete. A subsequent chat can link to the same canonical task and may take over only when the API permits a new claim.
 
+Use `update_task` to record a milestone, handoff, or completion with the current revision and claim. It saves any card changes, the execution state, the next action owner, and a complete continuity snapshot in one revision. Include `summary`, `decisions`, `references`, and `open_questions` in the snapshot. Use empty arrays for sections with nothing to carry forward. The separate `summary` describes this event. Use `coherence_note` to explain why the state, next action, owner, and evidence fit together.
+
+Choose `user`, `agent`, `external`, or `none` for `next_action_owner`. Supply `waiting_for` for an external owner. An external wait releases the claim, so use a state other than `in_progress`. Supply a blocker only for blocked work, where it is required. Ready, in-progress, review, and done work require acceptance criteria. Ready, in-progress, and review work also require a next step. For completion, set the owner to `none`, include evidence, and clear the next step with `"next_step": null` if one is set. An `in_progress` update extends the claim. Other update states release it.
+
+Existing `report_task`, `complete_task`, and `edit_task` remain available for intentional compatibility with older connectors or servers. If only the MCP tool is missing, check whether the installed CLI has `update`. Use a legacy mutation only when the server lacks the update route and the intended change can be recorded through that legacy operation. A rejected or unconfirmed update does not trigger a fallback.
+
+```bash
+python3 scripts/agents/taskd_cli.py update TASK_ID --expected-revision 7 --thread-id THREAD_ID \
+  --request-id REQUEST_ID --state needs_review --next-action-owner user \
+  --summary 'Submitted work for review' \
+  --coherence-note 'The checks passed and the user owns acceptance review.' \
+  --changes-json '{"next_step":"Review the results"}' \
+  --continuity-json '{"summary":"Checks passed","decisions":[],"references":[],"open_questions":[]}' \
+  --evidence 'Fixture run passed'
+python3 scripts/agents/taskd_cli.py history TASK_ID --limit 20
+```
+
+The current checkpoint includes the revision, time, and thread that recorded it. Coherence warnings flag mismatches in current work, such as a missing next step, acceptance criteria, or continuity. A checkpoint's provenance shows when it was saved, even if later edits advanced the task's current revision. When a later change makes the checkpoint stale, review those intervening events before using it as a handoff. History is newest first. Pass the returned `next_before_revision` to `--before-revision` or `before_revision` to retrieve older events. A null cursor means the page is final.
+
 `edit_task` accepts a `changes` object containing title, scope, priority_label, notes, next_step, acceptance_criteria, or execution_state (`ready`/`backlog`). Explicit null clears notes, next_step, or priority; `[]` clears criteria. Setting execution_state releases the claim. Local title, scope and priority edits survive Trello synchronization while preserving the original card/board IDs. Use backlog for deferred work; a stored idea does not authorize execution.
 
 `transfer_task` moves an existing managed card from `source_project_key` to the destination `project_key`. It requires the current revision, an active claim held by the calling credential and thread, and write access to both projects. Omit `work_key` to keep the current key. An occupied destination pair causes a conflict. The transfer records an event and keeps the card ID, scope, source, history, linked threads, and active lease. The HTTP operation is `POST /api/agent/v1/tasks/{task_id}/transfer` with these fields plus `expected_revision`, `thread_id`, and `request_id`. On replay, the credential still needs access to both projects and the card's current project.
@@ -57,9 +78,9 @@ TaskD assigns a revision to the record. Use the current revision and the claimin
 
 ## Recover interrupted tracking
 
-Mutations receive a UUID when the caller omits `request_id`. If a transport failure prevents confirmation, the connector returns a `queued` error with the request ID. The CLI uses exit status 2 in this case. Each queued payload is stored with its original ID, revision, thread, and evidence in a mode-0600 file under `$XDG_STATE_HOME/alphawave-taskd/outbox` or `~/.local/state/alphawave-taskd/outbox`. Set `ALPHAWAVE_AGENT_OUTBOX_DIR` to override the directory. Queues are scoped to the origin and token, so use the same credential and origin for replay.
+Mutations receive a UUID when the caller omits `request_id`. A verified response confirms the change. When a transport failure or an unverifiable success response leaves the outcome uncertain, the connector attempts to save the mutation for replay. A `queued` error with the request ID and `outcome: queued` confirms a safe local save and uses CLI exit status 2. If the save fails, an `outbox` error returns the original request ID and `outcome: unconfirmed` with CLI exit status 1. In that case, keep the original payload, check the current task, and use the same request ID and payload if you retry. Each queued payload is stored with its original ID, revision, thread, and evidence in a mode-0600 file under `$XDG_STATE_HOME/alphawave-taskd/outbox` or `~/.local/state/alphawave-taskd/outbox`. Set `ALPHAWAVE_AGENT_OUTBOX_DIR` to override the directory. Queues are scoped to the origin and token, so use the same credential and origin for replay.
 
-Run `flush` explicitly when connectivity returns. It removes each request after a verified response. It returns prior confirmations plus the first error if stopped, and keeps that entry and everything after it. HTTP errors, including 409, never add new entries. If replay stops on a conflict, read the task and compare its current revision, claim, and state. When an entry is obsolete, discard it by request ID after review. Submit any newly authorized mutation with fresh state and a new request ID. An idempotent replay confirms the original operation and may return an earlier revision, so reread before any further mutation.
+Run `flush` explicitly when connectivity returns. It removes each request after a verified response. It returns prior confirmations plus the first error if stopped, and keeps that entry and everything after it. HTTP errors and local permission denials do not add new entries. Permission denials, validation errors, and conflicts report `outcome: failed`. HTTP 5xx responses report `outcome: unconfirmed`. If replay stops on a conflict, read the task and compare its current revision, claim, and state. When an entry is obsolete, discard it by request ID after review. Submit any newly authorized mutation with fresh state and a new request ID. An idempotent replay confirms the original operation and may return an earlier revision, so reread before any further mutation.
 
 ## Global evaluation and project identity
 

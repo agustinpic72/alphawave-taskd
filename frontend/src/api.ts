@@ -45,7 +45,11 @@ export type AgentWorkEvent = {
   evidence: string[];
   state: AgentExecutionState;
   created_at: string;
+  revision?: number | null;
+  coherence_note?: string | null;
 };
+
+export type AgentNextActionOwner = "user" | "agent" | "external" | "none";
 
 export type AgentWorkItem = {
   task: Task;
@@ -65,6 +69,19 @@ export type AgentWorkItem = {
   remote_status: "pending" | "completed" | null;
   threads: Array<{ thread_id: string; title: string | null }>;
   events: AgentWorkEvent[];
+  continuity?: {
+    summary: string;
+    decisions: string[];
+    references: string[];
+    open_questions: string[];
+  } | null;
+  continuity_updated_at?: string | null;
+  continuity_revision?: number | null;
+  continuity_thread_id?: string | null;
+  continuity_stale?: boolean;
+  next_action_owner?: AgentNextActionOwner | null;
+  waiting_for?: string | null;
+  coherence_warnings?: string[];
 };
 
 export type TaskPatch = Partial<

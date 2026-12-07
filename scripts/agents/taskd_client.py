@@ -27,6 +27,7 @@ class TaskDError(Exception):
                 "message": str(self),
                 "status": self.status,
                 "request_id": self.request_id,
+                "outcome": getattr(self, "outcome", None),
             }.items()
             if value is not None
         }
@@ -34,6 +35,11 @@ class TaskDError(Exception):
 
 class ConfigurationError(TaskDError):
     code = "configuration"
+
+
+class NetworkAccessError(TaskDError):
+    code = "network_access_denied"
+    outcome = "failed"
 
 
 class NetworkError(TaskDError):
@@ -48,8 +54,20 @@ class OutboxError(TaskDError):
     code = "outbox"
 
 
+class UnqueuedMutationError(OutboxError):
+    outcome = "unconfirmed"
+
+    def __init__(self, request_id, failure):
+        self.request_id = request_id
+        super().__init__(
+            "TaskD did not confirm the change, and the original request was not safely queued. "
+            f"{failure} Reconcile the task before retrying with the same request ID and payload."
+        )
+
+
 class QueuedError(TaskDError):
     code = "queued"
+    outcome = "queued"
 
     def __init__(self, request_id):
         self.request_id = request_id
@@ -59,6 +77,7 @@ class QueuedError(TaskDError):
 class APIError(TaskDError):
     def __init__(self, status):
         self.status = status
+        self.outcome = "unconfirmed" if status >= 500 else "failed"
         self.code, message = {
             401: ("unauthorized", "TaskD rejected the agent token."),
             403: ("forbidden", "The agent token cannot access this operation."),
@@ -216,6 +235,42 @@ def verify_item(item, task_id=None):
         raise ProtocolError("TaskD did not return a valid result for the requested task.")
 
 
+def checkpoint_value(value):
+    """Match the server's normalization of validated checkpoint strings."""
+    if isinstance(value, list):
+        return [entry.strip() for entry in value]
+    return value.strip() if isinstance(value, str) else value
+
+
+def verify_update(item, body):
+    continuity = {key: checkpoint_value(value) for key, value in body["continuity"].items()}
+    if (
+        item["revision"] != body["expected_revision"] + 1
+        or item.get("continuity") != continuity
+        or item.get("continuity_revision") != item["revision"]
+        or item.get("continuity_thread_id") != body["thread_id"].strip()
+        or item.get("next_action_owner") != body["next_action_owner"]
+        or item.get("waiting_for") != checkpoint_value(body.get("waiting_for"))
+        or item.get("blocker") != checkpoint_value(body.get("blocker"))
+    ):
+        raise ProtocolError("TaskD did not confirm the requested continuity checkpoint.")
+
+    task = item["task"]
+    changes = body.get("changes") or {}
+    for key, value in changes.items():
+        if key == "notes":
+            try:
+                metadata = json.loads(task.get("metadata_json") or "{}")
+            except (TypeError, ValueError):
+                metadata = None
+            if not isinstance(metadata, dict) or metadata.get("notes") != (value or ""):
+                raise ProtocolError("TaskD did not confirm the requested card notes.")
+            continue
+        fields = item if key in {"next_step", "acceptance_criteria"} else task
+        if key not in fields or fields[key] != checkpoint_value(value):
+            raise ProtocolError("TaskD did not confirm the requested card changes.")
+
+
 class TaskDClient:
     def __init__(self):
         raw_url = os.environ.get("ALPHAWAVE_AGENT_BASE_URL", "http://127.0.0.1:8711")
@@ -256,6 +311,9 @@ class TaskDClient:
             exc.close()
             raise APIError(exc.code) from None
         except (URLError, OSError, http.client.HTTPException) as exc:
+            reason = exc.reason if isinstance(exc, URLError) else exc
+            if isinstance(reason, PermissionError):
+                raise NetworkAccessError("Local permissions denied access to the TaskD API.") from None
             raise NetworkError("Cannot reach TaskD or read the complete response. Check whether its API is available.") from exc
         try:
             result = json.loads(raw)
@@ -297,10 +355,38 @@ class TaskDClient:
         verify_item(result, task_id)
         return result
 
+    def get_task_history(self, task_id, before_revision=None, limit=50):
+        filters = {"before_revision": before_revision, "limit": limit}
+        query = urlencode({key: value for key, value in filters.items() if value is not None})
+        result = self.request(f"{task_path(task_id)}/history?{query}")
+        events = result.get("events")
+        cursor = result.get("next_before_revision")
+        if (
+            not isinstance(events, list)
+            or any(
+                not isinstance(event, dict)
+                or type(event.get("revision")) is not int
+                or event["revision"] < 1
+                for event in events
+            )
+            or "next_before_revision" not in result
+            or (cursor is not None and (type(cursor) is not int or cursor < 1))
+        ):
+            raise ProtocolError("TaskD did not return a valid task history page.")
+        revisions = [event["revision"] for event in events]
+        if (
+            len(revisions) > limit
+            or (revisions and before_revision is not None and revisions[0] >= before_revision)
+            or any(newer <= older for newer, older in zip(revisions, revisions[1:]))
+            or (cursor is not None and (not revisions or cursor != revisions[-1]))
+        ):
+            raise ProtocolError("TaskD returned out-of-order task history or an invalid cursor.")
+        return result
+
     def send_mutation(self, path, body):
         operation = path.rsplit("/", 1)[-1]
         if not path.startswith("/tasks/") or operation not in {
-            "upsert", "claim", "report", "complete", "edit", "transfer", "discard",
+            "upsert", "claim", "report", "complete", "edit", "transfer", "discard", "update",
         }:
             raise OutboxError("Invalid TaskD mutation in the outbox.")
         result = self.request(path, body)
@@ -324,14 +410,14 @@ class TaskDClient:
             expected_state = {
                 "claim": "in_progress", "report": body.get("state"), "complete": "done",
                 "edit": body.get("execution_state", "in_progress"), "transfer": "in_progress",
-                "discard": "cancelled",
+                "discard": "cancelled", "update": body.get("state"),
             }[operation]
             if result["execution_state"] != expected_state:
                 raise ProtocolError("TaskD returned a state that does not confirm the change.")
-            if expected_state == "in_progress" and operation in {"claim", "edit", "transfer"}:
+            if expected_state == "in_progress" and operation in {"claim", "edit", "transfer", "update"}:
                 if result.get("claim_thread_id") != body["thread_id"].strip():
                     raise ProtocolError("TaskD returned a claim for a different thread.")
-            if operation in {"edit", "discard"} and expected_state != "in_progress":
+            if operation in {"edit", "discard", "update"} and expected_state != "in_progress":
                 if any(result.get(key) is not None for key in ("claim_client_id", "claim_thread_id", "lease_expires_at")):
                     raise ProtocolError("TaskD did not confirm that the claim was released.")
             if operation == "transfer" and any(
@@ -339,27 +425,32 @@ class TaskDClient:
                 for key in ("project_key", "work_key") if key in body
             ):
                 raise ProtocolError("TaskD returned a result for a different destination.")
+            if operation == "update":
+                verify_update(result, body)
             if operation == "discard" and result["task"].get("status") != "deleted":
                 raise ProtocolError("TaskD did not confirm that the card was moved to trash.")
         return result
 
     def mutate(self, operation, *, task_id=None, request_id=None, **fields):
-        path = "/tasks/upsert" if operation == "upsert" else f"{task_path(task_id)}/{operation}"
+        request_id = request_id if request_id is not None else str(uuid4())
         body = fields if operation == "edit" else {key: value for key, value in fields.items() if value is not None}
-        body["request_id"] = request_id if request_id is not None else str(uuid4())
+        if operation == "update":
+            body["waiting_for"] = fields.get("waiting_for")
+            body.setdefault("evidence", [])
+        body["request_id"] = request_id
         if operation == "upsert" and task_id is not None:
             body["task_id"] = task_id
         try:
+            path = "/tasks/upsert" if operation == "upsert" else f"{task_path(task_id)}/{operation}"
             return self.send_mutation(path, body)
-        except NetworkError:
+        except (NetworkError, ProtocolError):
             try:
                 self.outbox.append(path, body)
             except OutboxError as exc:
-                exc.request_id = body["request_id"]
-                raise
-            raise QueuedError(body["request_id"]) from None
+                raise UnqueuedMutationError(request_id, exc) from None
+            raise QueuedError(request_id) from None
         except TaskDError as exc:
-            exc.request_id = body["request_id"]
+            exc.request_id = request_id
             raise
 
     def flush(self):

@@ -16,6 +16,10 @@ mcp = MCPServer("AlphaWave TaskD")
 READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 State = Literal["backlog", "ready", "in_progress", "blocked", "needs_review", "done", "cancelled"]
 ReportState = Literal["in_progress", "blocked", "needs_review", "ready"]
+UpdateState = Literal["backlog", "ready", "in_progress", "blocked", "needs_review", "done"]
+NextActionOwner = Literal["user", "agent", "external", "none"]
+CheckpointText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
+CheckpointList = Annotated[list[CheckpointText], Field(max_length=30)]
 Key = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
 Revision = Annotated[int, Field(ge=1)]
 Lease = Annotated[int, Field(ge=1, le=3600)]
@@ -30,15 +34,27 @@ Scope = Annotated[
 ]
 
 
-@with_config(ConfigDict(extra="forbid", json_schema_extra={"minProperties": 1}))
-class TaskEdits(TypedDict, total=False):
+@with_config(ConfigDict(extra="forbid"))
+class CardChanges(TypedDict, total=False):
     title: Annotated[str, Field(min_length=1, max_length=500)]
     scope: Scope
     priority_label: Literal["high", "medium_high", "medium", "low"] | None
     notes: Annotated[str, Field(max_length=10000)] | None
     next_step: Annotated[str, Field(min_length=1, max_length=4000)] | None
     acceptance_criteria: Annotated[list[str], Field(max_length=30)]
+
+
+@with_config(ConfigDict(extra="forbid", json_schema_extra={"minProperties": 1}))
+class TaskEdits(CardChanges, total=False):
     execution_state: Literal["ready", "backlog"]
+
+
+@with_config(ConfigDict(extra="forbid"))
+class Continuity(TypedDict):
+    summary: CheckpointText
+    decisions: CheckpointList
+    references: CheckpointList
+    open_questions: CheckpointList
 
 
 def invoke(method, *args, **kwargs):
@@ -71,8 +87,38 @@ def search_existing_tasks(
 
 @mcp.tool(annotations=READ_ONLY)
 def get_task(task_id: str):
-    """Read the current TaskD task, revision, claim, acceptance criteria, and progress."""
+    """Read the current task, claim, revision, and continuity checkpoint with provenance and warnings.
+    Use the current revision when you need to save a new checkpoint with update_task.
+    """
     return invoke("get_task", task_id)
+
+
+@mcp.tool(annotations=READ_ONLY)
+def get_task_history(task_id: str, before_revision: Revision | None = None,
+                     limit: Annotated[int, Field(ge=1, le=100)] = 50):
+    """Read task events by revision. Pass next_before_revision to read the next page."""
+    return invoke("get_task_history", task_id, before_revision, limit)
+
+
+@mcp.tool()
+def update_task(
+    task_id: str, expected_revision: Revision, thread_id: str, state: UpdateState,
+    summary: CheckpointText, coherence_note: CheckpointText, continuity: Continuity,
+    next_action_owner: NextActionOwner, changes: CardChanges | None = None,
+    waiting_for: CheckpointText | None = None, blocker: CheckpointText | None = None,
+    evidence: CheckpointList | None = None, request_id: str | None = None,
+):
+    """Atomically update a claimed task and replace its continuity checkpoint.
+    Explain why the state, next action, owner, evidence, and handoff fit together in coherence_note.
+    Use the current revision and retain the request ID for safe replay. For done, provide evidence,
+    set the owner to none, and clear any next step. An external owner requires waiting_for.
+    """
+    return invoke(
+        "mutate", "update", task_id=task_id, expected_revision=expected_revision,
+        thread_id=thread_id, state=state, summary=summary, coherence_note=coherence_note,
+        continuity=continuity, next_action_owner=next_action_owner, changes=changes,
+        waiting_for=waiting_for, blocker=blocker, evidence=evidence, request_id=request_id,
+    )
 
 
 @mcp.tool()
@@ -88,7 +134,9 @@ def upsert_task(
     thread_title: str | None = None,
     request_id: str | None = None,
 ):
-    """Create canonical work or attach this thread to existing work. Supply task_id to adopt an existing TaskD card."""
+    """Create canonical work or attach this thread to existing work. Supply task_id to adopt an existing card.
+    Existing cards keep their field values. Use update_task or edit_task to apply changes.
+    """
     return invoke(
         "mutate", "upsert", task_id=task_id, request_id=request_id, project_key=project_key,
         work_key=work_key, title=title, thread_id=thread_id, scope=scope,
@@ -114,7 +162,9 @@ def report_task(
     summary: str, next_step: str, blocker: str | None = None,
     evidence: list[str] | None = None, request_id: str | None = None,
 ):
-    """Record a milestone, blocker, or handoff against the active claim and current revision."""
+    """Record a milestone, blocker, or handoff against the active claim and current revision.
+    Prefer update_task when the change includes a continuity checkpoint or a handoff owner.
+    """
     return invoke(
         "mutate", "report", task_id=task_id, expected_revision=expected_revision,
         thread_id=thread_id, state=state, summary=summary, next_step=next_step,
@@ -127,7 +177,9 @@ def complete_task(
     task_id: str, expected_revision: Revision, thread_id: str, summary: str,
     evidence: CompletionEvidence, request_id: str | None = None,
 ):
-    """Complete a task against the active claim and current revision with concrete evidence."""
+    """Complete a task against the active claim and current revision with concrete evidence.
+    Prefer update_task to include the final continuity checkpoint.
+    """
     return invoke(
         "mutate", "complete", task_id=task_id, expected_revision=expected_revision,
         thread_id=thread_id, summary=summary, evidence=evidence, request_id=request_id,
@@ -142,6 +194,7 @@ def edit_task(
     """Edit a claimed card using its current revision. Omitted fields stay as they are.
     Use null to clear notes, next_step, or priority_label, and [] to clear acceptance_criteria.
     Setting execution_state to ready or backlog releases the claim.
+    Prefer update_task when the same revision should also record execution state and continuity.
     """
     return invoke(
         "mutate", "edit", task_id=task_id, expected_revision=expected_revision,

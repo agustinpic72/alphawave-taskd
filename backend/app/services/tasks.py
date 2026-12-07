@@ -217,7 +217,11 @@ def apply_task_update(db: Session, task: Task, changes: dict, *, now: str) -> No
     if "snoozed_until" in changes:
         _event(db, task.id, "snoozed", {"snoozed_until": changes["snoozed_until"]}, user_id=task.user_id)
     if notes_changed:
-        _event(db, task.id, "corrected", {"field": "notes", "value": _metadata(task.metadata_json).get("notes", "")}, user_id=task.user_id)
+        _event(db, task.id, "corrected", {"field": "notes", "value": task_notes(task)}, user_id=task.user_id)
+
+
+def task_notes(task: Task) -> str:
+    return _metadata(task.metadata_json).get("notes", "") or ""
 
 
 def _metadata(raw: str | None) -> dict:
@@ -247,7 +251,10 @@ def snooze_task(db: Session, task: Task, snoozed_until: str, *, reason: str | No
 def complete_task(db: Session, task: Task) -> Task:
     now = utc_now_iso()
     mark_task_completed(db, task, now=now)
-    _reset_agent_claim(db, task.id, execution_state="done", next_step=None, blocker=None)
+    _reset_agent_claim(
+        db, task.id, execution_state="done", next_step=None, blocker=None, next_action_owner=None, waiting_for=None,
+        continuity_stale=AgentTask.continuity.is_not(None),
+    )
     db.commit()
     db.refresh(task)
     return task
@@ -331,13 +338,14 @@ def _reset_agent_claim(db: Session, task_id: str, **fields) -> None:
 
 
 def _restore_agent_work(db: Session, task_id: str) -> None:
+    reset_state = AgentTask.execution_state.in_(("done", "in_progress", "cancelled"))
     _reset_agent_claim(
         db,
         task_id,
-        execution_state=case(
-            (AgentTask.execution_state.in_(("done", "in_progress", "cancelled")), "ready"),
-            else_=AgentTask.execution_state,
-        ),
+        execution_state=case((reset_state, "ready"), else_=AgentTask.execution_state),
+        next_action_owner=case((reset_state, None), else_=AgentTask.next_action_owner),
+        waiting_for=case((reset_state, None), else_=AgentTask.waiting_for),
+        continuity_stale=AgentTask.continuity_stale | (reset_state & AgentTask.continuity.is_not(None)),
     )
 
 

@@ -223,20 +223,25 @@ def _planning_candidates(db: Session, *, user_id: str | None = None) -> Planning
             continue
         if work.execution_state in {"done", "cancelled"}:
             continue
+        active_lease = agent_work.has_active_lease(work, now)
         if not available:
-            if snoozed and work.execution_state in {"ready", "needs_review"} and not agent_work.has_active_lease(work, now):
+            if snoozed and work.execution_state in {"ready", "needs_review"} and not active_lease:
                 result.avoid.append(task)
             continue
-        if agent_work.has_active_lease(work, now):
+        if active_lease:
             result.delegated.append(_status_item(task, work, "running", "Un agente tiene esta tarea en curso."))
+        elif work.execution_state == "backlog":
+            result.deferred_count += 1
+        elif work.next_action_owner == "external":
+            result.waiting.append(
+                _status_item(task, work, "idle", work.waiting_for or "Está a la espera de una acción externa.")
+            )
         elif work.execution_state == "in_progress":
             result.waiting.append(
                 _status_item(task, work, "stale", "El plazo de la asignación del agente venció. Revisá el estado.")
             )
         elif work.execution_state == "blocked":
             result.waiting.append(_status_item(task, work, "idle", work.blocker or "Está bloqueada."))
-        elif work.execution_state == "backlog":
-            result.deferred_count += 1
         elif work.execution_state in {"ready", "needs_review"}:
             result.actionable.append(task)
             if task.scope == "Inbox":
@@ -257,6 +262,8 @@ def _status_item(
         next_step=work.next_step,
         execution_state=work.execution_state,
         activity_state=activity_state,
+        next_action_owner=work.next_action_owner,
+        waiting_for=work.waiting_for,
         priority=priority,
     )
 

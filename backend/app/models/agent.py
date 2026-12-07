@@ -1,6 +1,6 @@
 from typing import Any
 
-from sqlalchemy import JSON, ForeignKey, Index, Integer, Text, UniqueConstraint
+from sqlalchemy import JSON, ForeignKey, Index, Integer, Text, UniqueConstraint, false
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.db import Base
@@ -43,6 +43,13 @@ class AgentTask(Base):
     lease_expires_at: Mapped[str | None] = mapped_column(Text)
     lease_seconds: Mapped[int | None] = mapped_column(Integer)
     threads: Mapped[list[dict[str, str | None]]] = mapped_column(JSON)
+    continuity: Mapped[dict[str, Any] | None] = mapped_column(JSON(none_as_null=True))
+    continuity_stale: Mapped[bool] = mapped_column(default=False, server_default=false())
+    continuity_updated_at: Mapped[str | None] = mapped_column(Text)
+    continuity_revision: Mapped[int | None] = mapped_column(Integer)
+    continuity_thread_id: Mapped[str | None] = mapped_column(Text)
+    next_action_owner: Mapped[str | None] = mapped_column(Text)
+    waiting_for: Mapped[str | None] = mapped_column(Text)
 
 
 class AgentEvent(Base):
@@ -57,6 +64,7 @@ class AgentEvent(Base):
     event_type: Mapped[str] = mapped_column(Text)
     state: Mapped[str] = mapped_column(Text)
     summary: Mapped[str | None] = mapped_column(Text)
+    coherence_note: Mapped[str | None] = mapped_column(Text)
     evidence: Mapped[list[str]] = mapped_column(JSON)
     revision: Mapped[int] = mapped_column(Integer)
     created_at: Mapped[str] = mapped_column(Text)

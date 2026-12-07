@@ -13,11 +13,13 @@ from app.schemas.agent import (
     AgentComplete,
     AgentDiscard,
     AgentEdit,
+    AgentHistory,
     AgentReport,
     AgentState,
     AgentTaskList,
     AgentTaskRead,
     AgentTransfer,
+    AgentUpdate,
     AgentUpsert,
     Key,
 )
@@ -75,6 +77,25 @@ def list_tasks(
 @agent_router.get("/tasks/{task_id}")
 def get_task(task_id: str, db: DB, client: Client) -> AgentTaskRead:
     return agent_work.get_work(db, client, task_id)
+
+
+@agent_router.get("/tasks/{task_id}/history")
+def get_task_history(
+    task_id: str,
+    db: DB,
+    client: Client,
+    before_revision: Annotated[int | None, Query(ge=1)] = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 50,
+) -> AgentHistory:
+    return agent_work.history(db, client, task_id, before_revision=before_revision, limit=limit)
+
+
+@agent_router.post("/tasks/{task_id}/update")
+def update_task(task_id: str, payload: AgentUpdate, db: DB, client: Client) -> AgentTaskRead:
+    return agent_work.write(
+        db, client, "update", task_id, payload,
+        lambda db, client, now: agent_work.update_work(db, client, task_id, payload, now),
+    )
 
 
 @agent_router.post("/tasks/upsert")

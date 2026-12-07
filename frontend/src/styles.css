@@ -5291,6 +5291,7 @@ h2 {
 }
 
 .agent-work-state--attention,
+.agent-work-continuity-warning,
 .agent-work-remote {
   color: #e6c982;
 }
@@ -5342,6 +5343,20 @@ h2 {
 .agent-work-details h5 {
   margin: 8px 0 4px;
   font-size: inherit;
+}
+
+.agent-work-continuity {
+  max-width: 75ch;
+  padding-bottom: 6px;
+}
+
+.agent-work-continuity h6 {
+  margin: 8px 0 4px;
+  font-size: inherit;
+}
+
+.agent-work-continuity .agent-work-note {
+  white-space: pre-wrap;
 }
 
 .agent-work-event-list > li {
