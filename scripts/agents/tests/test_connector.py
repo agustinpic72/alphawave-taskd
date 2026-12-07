@@ -10,6 +10,7 @@ import sys
 import tempfile
 from threading import Thread
 import unittest
+from urllib.error import URLError
 from unittest.mock import patch
 from uuid import UUID
 
@@ -17,11 +18,30 @@ from uuid import UUID
 AGENT_DIR = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(AGENT_DIR))
 
-from taskd_client import APIError, ConfigurationError, ProtocolError, QueuedError, TaskDClient
+from taskd_client import (
+    APIError, ConfigurationError, NetworkAccessError, ProtocolError,
+    QueuedError, TaskDClient, UnqueuedMutationError,
+)
 
 
 PREFIX = "/api/agent/v1"
 TOKEN = "fixture-agent-token"
+CHECKPOINT = {
+    "summary": "Signed off on the implementation",
+    "decisions": ["Use the existing agent claim"],
+    "references": ["Fixture review"],
+    "open_questions": [],
+}
+UPDATE = {
+    "task_id": "task-1", "expected_revision": 2, "thread_id": "thread-1",
+    "request_id": "continuity-request", "state": "needs_review",
+    "summary": "Submitted work for review",
+    "coherence_note": "The user owns review and has the fixture results.",
+    "continuity": CHECKPOINT, "next_action_owner": "user", "waiting_for": None,
+    "changes": {"notes": None, "next_step": " Review fixture results ", "title": " Updated work ",
+                "acceptance_criteria": [" Review passes "]},
+    "evidence": ["Fixture passed"],
+}
 
 
 def item(revision=1, state="ready", **fields):
@@ -34,6 +54,15 @@ def item(revision=1, state="ready", **fields):
         "threads": [{"thread_id": "thread-1", "title": None}],
         **fields,
     }
+
+
+def updated_item(revision=3):
+    return item(
+        revision, "needs_review", continuity=CHECKPOINT, continuity_revision=revision,
+        continuity_thread_id="thread-1", next_action_owner="user", waiting_for=None,
+        next_step="Review fixture results", acceptance_criteria=["Review passes"],
+        task={"id": "task-1", "title": "Updated work", "status": "active", "metadata_json": '{"notes":""}'},
+    )
 
 
 class AgentFixture(BaseHTTPRequestHandler):
@@ -267,6 +296,87 @@ class ConnectorTests(unittest.TestCase):
         self.assertEqual(self.server.calls[0], self.server.calls[1])
         self.assertEqual(self.server.calls[0], self.server.calls[2])
 
+    def test_cli_update_replays_original_json_and_reads_history(self):
+        command = [
+            sys.executable, str(AGENT_DIR / "taskd_cli.py"), "update", "task-1",
+            "--expected-revision", "2", "--thread-id", "thread-1", "--request-id", UPDATE["request_id"],
+            "--state", UPDATE["state"], "--summary", UPDATE["summary"],
+            "--coherence-note", UPDATE["coherence_note"], "--next-action-owner", UPDATE["next_action_owner"],
+            "--continuity-json", json.dumps(CHECKPOINT), "--changes-json", json.dumps(UPDATE["changes"]),
+            "--evidence", UPDATE["evidence"][0],
+        ]
+        self.server.responses.extend([None, (200, updated_item())])
+        queued = subprocess.run(command, capture_output=True, text=True, timeout=10)
+        self.assertEqual(queued.returncode, 2, queued.stderr)
+        error = json.loads(queued.stderr)["error"]
+        self.assertEqual((error["code"], error["request_id"]), ("queued", UPDATE["request_id"]))
+        original = self.server.calls[-1]
+        self.assertEqual(original[1], PREFIX + "/tasks/task-1/update")
+        self.assertEqual(json.loads(original[3]), {key: value for key, value in UPDATE.items() if key != "task_id"})
+        self.assertEqual(self.client.flush()["flushed"][0]["item"], updated_item())
+        self.assertEqual(self.server.calls[-1], original)
+
+        history = {"events": [{"revision": 3, "coherence_note": UPDATE["coherence_note"]}],
+                   "next_before_revision": 3}
+        self.server.responses.append((200, history))
+        read = subprocess.run(
+            [sys.executable, str(AGENT_DIR / "taskd_cli.py"), "history", "task-1",
+             "--before-revision", "4", "--limit", "1"],
+            capture_output=True, text=True, timeout=10,
+        )
+        self.assertEqual(read.returncode, 0, read.stderr)
+        self.assertEqual(json.loads(read.stdout), history)
+        self.assertEqual(self.server.calls[-1][1], PREFIX + "/tasks/task-1/history?before_revision=4&limit=1")
+
+    def test_mutation_with_unverified_success_is_queued_until_confirmed(self):
+        missing_changes = {**updated_item(), "next_step": "The previous next step"}
+        stale_continuity = {**updated_item(), "continuity": {**CHECKPOINT, "summary": "Old summary"}}
+        self.server.responses.extend([(200, missing_changes), (200, stale_continuity), (200, updated_item())])
+        with self.assertRaises(QueuedError) as attempt:
+            self.client.mutate("update", **UPDATE)
+        self.assertEqual(attempt.exception.request_id, UPDATE["request_id"])
+        self.assertEqual(self.client.flush()["remaining"], 1)
+        self.assertEqual(self.client.flush()["remaining"], 0)
+        self.assertEqual(self.server.calls, [self.server.calls[0]] * 3)
+
+    def test_transport_failure_with_unwriteable_queue_preserves_original_id(self):
+        self.client.outbox.root.write_text("This path is a file, not a directory.", encoding="utf-8")
+        self.server.responses.append(None)
+        with self.assertRaises(UnqueuedMutationError) as attempt:
+            self.client.mutate("update", **UPDATE)
+        self.assertEqual(attempt.exception.request_id, UPDATE["request_id"])
+        self.assertEqual(attempt.exception.as_dict()["outcome"], "unconfirmed")
+        self.assertIn("was not safely queued", str(attempt.exception))
+        self.assertNotIn(TOKEN, str(attempt.exception))
+        self.assertEqual(len(self.server.calls), 1)
+
+    def test_local_network_permission_denial_does_not_queue(self):
+        with patch.object(self.client.opener, "open", side_effect=URLError(PermissionError("denied"))) as send:
+            with self.assertRaises(NetworkAccessError) as attempt:
+                self.client.mutate("update", **UPDATE)
+        self.assertEqual(attempt.exception.request_id, UPDATE["request_id"])
+        self.assertEqual(attempt.exception.as_dict()["outcome"], "failed")
+        send.assert_called_once()
+        self.assertFalse(self.client.outbox.root.exists())
+
+    def test_update_denials_are_never_queued(self):
+        for status in (401, 403, 409, 422):
+            self.server.responses.append((status, {"detail": TOKEN}))
+            with self.assertRaises(APIError) as attempt:
+                self.client.mutate("update", **UPDATE)
+            self.assertEqual(attempt.exception.request_id, UPDATE["request_id"])
+            self.assertEqual(attempt.exception.status, status)
+            self.assertEqual(attempt.exception.as_dict()["outcome"], "failed")
+            self.assertNotIn(TOKEN, str(attempt.exception))
+            self.assertFalse(self.client.outbox.root.exists())
+        self.assertEqual(len(self.server.calls), 4)
+
+    def test_history_rejects_nonadvancing_cursor(self):
+        self.server.responses.append((200, {"events": [{"revision": 4}], "next_before_revision": 4}))
+        with self.assertRaises(ProtocolError):
+            self.client.get_task_history("task-1", before_revision=4)
+        self.assertFalse(self.client.outbox.root.exists())
+
     def test_direct_conflict_has_type_and_never_queues_or_retries(self):
         self.server.responses.append((409, {"detail": "fixture secret " + TOKEN}))
         with self.assertRaises(APIError) as attempt:
@@ -346,6 +456,9 @@ class ConnectorTests(unittest.TestCase):
             (200, item(3, "ready")),
             (200, item(4, "in_progress", claim_thread_id="thread-1", project_key="project-beta")),
             (200, item(5, "cancelled", task={"id": "task-1", "status": "deleted"})),
+            (200, updated_item(3)),
+            (200, {"events": [{"revision": 3, "coherence_note": UPDATE["coherence_note"]}],
+                   "next_before_revision": None}),
         ])
 
         async def interact():
@@ -358,7 +471,7 @@ class ConnectorTests(unittest.TestCase):
                 self.assertEqual(available, {
                     "list_tasks", "search_existing_tasks", "get_task", "upsert_task", "claim_task", "report_task",
                     "complete_task", "edit_task", "transfer_task", "discard_task", "flush_outbox",
-                    "discard_outbox_request",
+                    "discard_outbox_request", "update_task", "get_task_history",
                 })
                 upsert_tool = next(tool for tool in tools.tools if tool.name == "upsert_task")
                 scope_field = upsert_tool.input_schema["properties"]["scope"]
@@ -426,5 +539,26 @@ class ConnectorTests(unittest.TestCase):
                 self.assertFalse(discarded.is_error)
                 self.assertEqual(discarded.structured_content["execution_state"], "cancelled")
                 self.assertEqual(json.loads(self.server.calls[-1][3])["reason"], "Obsolete")
+
+                update_tool = next(tool for tool in tools.tools if tool.name == "update_task")
+                schema = update_tool.input_schema
+                self.assertIn("coherence_note", schema["required"])
+                self.assertEqual(set(schema["$defs"]["Continuity"]["required"]), set(CHECKPOINT))
+                self.assertNotIn("execution_state", schema["$defs"]["CardChanges"]["properties"])
+                rejected = await client.call_tool(
+                    "update_task", {**UPDATE, "continuity": {"summary": "No arrays"}},
+                )
+                self.assertTrue(rejected.is_error)
+                self.assertEqual(self.server.calls[-1][1], PREFIX + "/tasks/task-1/discard")
+                updated = await client.call_tool("update_task", UPDATE)
+                self.assertFalse(updated.is_error)
+                self.assertEqual(updated.structured_content, updated_item())
+                body = json.loads(self.server.calls[-1][3])
+                self.assertNotIn("task_id", body)
+                self.assertEqual(body["changes"], UPDATE["changes"])
+
+                history = await client.call_tool("get_task_history", {"task_id": "task-1"})
+                self.assertFalse(history.is_error)
+                self.assertEqual(history.structured_content["events"][0]["revision"], 3)
 
         asyncio.run(interact())

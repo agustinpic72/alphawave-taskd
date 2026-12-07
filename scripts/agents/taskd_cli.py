@@ -10,6 +10,8 @@ from taskd_client import TaskDClient, TaskDError
 
 STATES = ("backlog", "ready", "in_progress", "blocked", "needs_review", "done", "cancelled")
 REPORT_STATES = ("in_progress", "blocked", "needs_review", "ready")
+UPDATE_STATES = ("backlog", "ready", "in_progress", "blocked", "needs_review", "done")
+NEXT_ACTION_OWNERS = ("user", "agent", "external", "none")
 SCOPE_HELP = (
     "Short TaskD UI category such as Work, Home, or Inbox (1–200 characters). "
     "Put work details in acceptance criteria or task notes."
@@ -21,6 +23,16 @@ def scope_category(value):
     if not 1 <= len(category) <= 200:
         raise argparse.ArgumentTypeError(SCOPE_HELP)
     return category
+
+
+def json_object(value):
+    try:
+        result = json.loads(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("Expected a valid JSON object.") from None
+    if not isinstance(result, dict):
+        raise argparse.ArgumentTypeError("Expected a JSON object.")
+    return result
 
 
 def parser():
@@ -41,6 +53,21 @@ def parser():
 
     get = commands.add_parser("get", help="Read a task by its TaskD ID")
     get.add_argument("task_id")
+
+    history = commands.add_parser("history", help="Read task events by revision")
+    history.add_argument("task_id")
+    history.add_argument("--before-revision", type=int)
+    history.add_argument("--limit", type=int, default=50)
+
+    update = commands.add_parser("update", help="Atomically update a claimed task and save its continuity")
+    update.add_argument("--state", choices=UPDATE_STATES, required=True)
+    update.add_argument("--coherence-note", required=True, help="Why the state, next action, owner, and evidence fit")
+    update.add_argument("--continuity-json", dest="continuity", type=json_object, required=True,
+                        help="JSON object with summary, decisions, references, and open_questions")
+    update.add_argument("--next-action-owner", choices=NEXT_ACTION_OWNERS, required=True)
+    update.add_argument("--changes-json", dest="changes", type=json_object, help="JSON object of card edits")
+    update.add_argument("--waiting-for")
+    update.add_argument("--blocker")
 
     upsert = commands.add_parser("upsert", help="Create or attach a thread to canonical work")
     upsert.add_argument("--project-key", required=True)
@@ -91,15 +118,15 @@ def parser():
     discard_task = commands.add_parser("discard-task", help="Move a claimed card to TaskD trash")
     discard_task.add_argument("--reason", required=True)
 
-    for command in (upsert, claim, report, complete, edit, transfer, discard_task):
+    for command in (upsert, claim, report, complete, edit, transfer, discard_task, update):
         command.add_argument("--thread-id", required=True)
         command.add_argument("--request-id")
 
-    for command in (claim, report, complete, edit, transfer, discard_task):
+    for command in (claim, report, complete, edit, transfer, discard_task, update):
         command.add_argument("task_id")
         command.add_argument("--expected-revision", type=int, required=True)
 
-    for command in (report, complete):
+    for command in (report, complete, update):
         command.add_argument("--summary", required=True)
         command.add_argument("--evidence", action="append", default=[], required=command is complete)
 
@@ -114,7 +141,7 @@ def main():
     operation = args.pop("operation")
     try:
         client = TaskDClient()
-        if operation in {"claim", "complete", "report", "upsert", "edit", "transfer"}:
+        if operation in {"claim", "complete", "report", "upsert", "edit", "transfer", "update"}:
             result = client.mutate(operation, **args)
         elif operation == "discard-task":
             result = client.mutate("discard", **args)
@@ -124,6 +151,8 @@ def main():
             result = client.search_existing_tasks(**args)
         elif operation == "get":
             result = client.get_task(**args)
+        elif operation == "history":
+            result = client.get_task_history(**args)
         elif operation == "discard":
             result = client.discard(**args)
         else:

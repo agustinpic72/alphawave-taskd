@@ -4,7 +4,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-from app.schemas.agent import AgentState
+from app.schemas.agent import AgentState, NextActionOwner
 from app.schemas.tasks import TaskRead
 
 
@@ -32,6 +32,8 @@ class PlanItem(BaseModel):
     next_step: str | None = None
     execution_state: AgentState | None = None
     activity_state: Literal["idle", "running", "stale"] | None = None
+    next_action_owner: NextActionOwner | None = None
+    waiting_for: str | None = None
 
 
 class PlanGroup(BaseModel):

@@ -215,3 +215,84 @@ test("polls only when visible and refreshes on visibility or focus changes", asy
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await expect.poll(() => requests).toBe(4);
 });
+
+test("shows continuity and external waiting in the task detail", async ({ page }, testInfo) => {
+  const assertNoBrowserErrors = installBrowserGuards(page);
+  const updatedAt = "2026-10-15T08:18:00Z";
+  const reference = "https://example.test/fixture/" + "report-".repeat(18);
+  const plainText = '<img src="fixture.png">';
+  const tasks = [
+    agentItem("Publicar el informe", "ready", {
+      next_action_owner: "external",
+      waiting_for: "Confirmación del equipo editorial",
+      continuity: {
+        summary: "El borrador está listo para revisión editorial.",
+        decisions: ["Mantener el formato del último informe"],
+        references: [reference, plainText],
+        open_questions: ["¿Qué fecha de publicación confirma el equipo?"],
+      },
+      continuity_updated_at: updatedAt,
+      coherence_warnings: ["continuity_needs_review", "missing_next_step"],
+      events: [{
+        id: "event-continuity", client_id: "fixture-client", thread_id: "fixture-thread-2",
+        event_type: "updated", summary: null, evidence: [], state: "ready", created_at: updatedAt,
+        revision: 3, coherence_note: "El equipo editorial tiene el borrador.",
+      }],
+    }),
+    agentItem("Validar la entrega", "in_progress", {
+      activity_state: "running",
+      lease_expires_at: "2026-10-15T08:45:00Z",
+      next_action_owner: "external",
+      waiting_for: "Revisión de la contraparte",
+    }),
+    agentItem("Preparar borrador", "ready", {
+      acceptance_criteria: ["Borrador disponible"],
+      coherence_warnings: ["missing_continuity"],
+    }),
+  ];
+  await openTodo(page, (route) => route.fulfill({ json: { tasks } }));
+  await agentsButton(page).click();
+
+  const running = page.getByRole("region", { name: "Trabajando ahora" });
+  await expect(running.getByRole("heading", { name: "Validar la entrega" })).toBeVisible();
+  await expect(running.getByText("En curso", { exact: true })).toBeVisible();
+  const waiting = page.getByRole("region", { name: "Necesita atención" });
+  await expect(waiting.getByRole("heading", { name: "Publicar el informe" })).toBeVisible();
+  await expect(waiting.getByText("En espera de un tercero")).toBeVisible();
+  await expect(waiting.getByText("Confirmación del equipo editorial")).toBeHidden();
+
+  const disclosure = waiting.locator("summary");
+  await disclosure.focus();
+  await disclosure.press("Enter");
+  await expect(disclosure).toBeFocused();
+  await expect(waiting.getByRole("heading", { name: "Contexto de continuidad" })).toBeVisible();
+  await expect(waiting.locator(".agent-work-continuity time")).toHaveAttribute("datetime", updatedAt);
+  await expect(waiting.getByText("El borrador está listo para revisión editorial.")).toBeVisible();
+  await expect(waiting.getByText("Mantener el formato del último informe")).toBeVisible();
+  await expect(waiting.getByText("Confirmación del equipo editorial")).toBeVisible();
+  await expect(waiting.getByText("Responsable del próximo paso Tercero")).toBeVisible();
+  await expect(waiting.getByText("¿Qué fecha de publicación confirma el equipo?")).toBeVisible();
+  await expect(waiting.getByText("El contexto necesita revisión tras cambios posteriores.")).toBeVisible();
+  await expect(waiting.getByText("Falta el próximo paso.")).toBeVisible();
+  await expect(waiting.getByText(/Continuidad actualizada/)).toBeVisible();
+  await expect(waiting.getByText("El equipo editorial tiene el borrador.")).toBeVisible();
+  await expect(waiting.getByText(reference, { exact: true })).toBeVisible();
+  await expect(waiting.getByText(plainText, { exact: true })).toBeVisible();
+  await expect(waiting.getByRole("link")).toHaveCount(0);
+  await expect(waiting.locator("img")).toHaveCount(0);
+  await page.screenshot({ path: testInfo.outputPath("continuity-desktop.png"), fullPage: true });
+
+  await page.setViewportSize({ width: 320, height: 720 });
+  await assertNoHorizontalOverflow(page, "continuity detail at 320px");
+  await page.screenshot({ path: testInfo.outputPath("continuity-mobile.png"), fullPage: true });
+  await disclosure.press("Space");
+  await expect(waiting.getByText("Confirmación del equipo editorial")).toBeHidden();
+
+  const legacy = page.getByRole("region", { name: "Siguiente" });
+  await expect(legacy.getByText("Lista para empezar")).toBeVisible();
+  await legacy.locator("summary").click();
+  await expect(legacy.getByText("Sin contexto de continuidad registrado")).toBeVisible();
+  await expect(legacy.getByText("Borrador disponible")).toBeVisible();
+  await expect(legacy.getByText("Advertencias de coherencia")).toHaveCount(0);
+  await assertNoBrowserErrors();
+});

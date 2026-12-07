@@ -20,12 +20,14 @@ from app.schemas.agent import (
     AgentDiscard,
     AgentEdit,
     AgentEventRead,
+    AgentHistory,
     AgentReport,
     AgentRequest,
     AgentState,
     AgentTaskList,
     AgentTaskRead,
     AgentTransfer,
+    AgentUpdate,
     AgentUpsert,
     AgentVersionedRequest,
 )
@@ -95,10 +97,22 @@ def release_lease(work: AgentTask) -> None:
     work.lease_seconds = None
 
 
+def _clear_next_action(work: AgentTask) -> None:
+    work.next_action_owner = None
+    work.waiting_for = None
+
+
+def _mark_continuity_stale(work: AgentTask) -> None:
+    if work.continuity is not None:
+        work.continuity_stale = True
+
+
 def mark_external_completion(work: AgentTask) -> None:
+    _mark_continuity_stale(work)
     work.execution_state = "done"
     work.next_step = None
     work.blocker = None
+    _clear_next_action(work)
     release_lease(work)
 
 
@@ -163,6 +177,14 @@ def _read(work: AgentTask, task: Task, events: list[AgentEventRead], now: str) -
             remote_status = "completed"
         elif work.execution_state == "done":
             remote_status = "pending"
+    warnings = ["continuity_needs_review"] if work.continuity_stale else []
+    if work.execution_state not in {"done", "cancelled", "backlog"}:
+        if not work.acceptance_criteria:
+            warnings.append("missing_acceptance_criteria")
+        if not work.continuity:
+            warnings.append("missing_continuity")
+        if not work.next_step and work.execution_state != "blocked":
+            warnings.append("missing_next_step")
     return AgentTaskRead(
         task=TaskRead.model_validate(task),
         project_key=work.project_key,
@@ -181,6 +203,14 @@ def _read(work: AgentTask, task: Task, events: list[AgentEventRead], now: str) -
         remote_status=remote_status,
         threads=work.threads,
         events=events,
+        continuity=work.continuity,
+        continuity_stale=work.continuity_stale,
+        continuity_updated_at=work.continuity_updated_at,
+        continuity_revision=work.continuity_revision,
+        continuity_thread_id=work.continuity_thread_id,
+        next_action_owner=work.next_action_owner,
+        waiting_for=work.waiting_for,
+        coherence_warnings=warnings,
     )
 
 
@@ -248,6 +278,26 @@ def get_work(db: Session, client: AgentClient, task_id: str) -> AgentTaskRead:
     return _read(work, task, _recent_events(db, [task_id]).get(task_id, []), utc_now())
 
 
+def history(
+    db: Session,
+    client: AgentClient,
+    task_id: str,
+    *,
+    before_revision: int | None,
+    limit: int,
+) -> AgentHistory:
+    require_access(client)
+    _get_work(db, client, task_id)
+    query = select(AgentEvent).where(AgentEvent.task_id == task_id)
+    if before_revision is not None:
+        query = query.where(AgentEvent.revision < before_revision)
+    events = list(db.scalars(query.order_by(AgentEvent.revision.desc()).limit(limit + 1)))
+    return AgentHistory(
+        events=[AgentEventRead.model_validate(event) for event in events[:limit]],
+        next_before_revision=events[limit - 1].revision if len(events) > limit else None,
+    )
+
+
 def write(
     db: Session,
     client: AgentClient,
@@ -257,7 +307,7 @@ def write(
     mutate: Mutation,
 ) -> AgentTaskRead:
     require_access(client, write=True)
-    fields = payload.model_dump(mode="json", exclude_unset=isinstance(payload, AgentEdit))
+    fields = payload.model_dump(mode="json", exclude_unset=isinstance(payload, (AgentEdit, AgentUpdate)))
     fingerprint = hash_token(json.dumps([operation, task_id, fields], sort_keys=True))
     try:
         lock_writes(db, client.user_id)
@@ -279,7 +329,21 @@ def write(
                 if current is None:
                     raise HTTPException(410, "The task for this operation was permanently deleted.")
                 require_access(client, write=True, project_key=current.project_key)
-            return AgentTaskRead.model_validate(previous.response)
+            response = previous.response
+            legacy_ids = [event["id"] for event in response["events"] if "revision" not in event]
+            if legacy_ids:
+                revisions = dict(db.execute(
+                    select(AgentEvent.id, AgentEvent.revision)
+                    .where(AgentEvent.task_id == previous.task_id, AgentEvent.id.in_(legacy_ids))
+                ).all())
+                response = {
+                    **response,
+                    "events": [
+                        {**event, "revision": revisions[event["id"]]} if "revision" not in event else event
+                        for event in response["events"]
+                    ],
+                }
+            return AgentTaskRead.model_validate(response)
 
         now = utc_now()
         work, task = mutate(db, client, now)
@@ -326,6 +390,7 @@ def _record(
     *,
     summary: str | None = None,
     evidence: list[str] | None = None,
+    coherence_note: str | None = None,
 ) -> None:
     work.revision += 1
     work.last_seen_at = now
@@ -338,6 +403,7 @@ def _record(
             event_type=event_type,
             state=work.execution_state,
             summary=summary,
+            coherence_note=coherence_note,
             evidence=evidence or [],
             revision=work.revision,
             created_at=now,
@@ -373,6 +439,7 @@ def upsert(db: Session, client: AgentClient, payload: AgentUpsert, now: str) -> 
         thread_changed = _add_thread(work, payload.thread_id, payload.thread_title)
         if not work.acceptance_criteria and payload.acceptance_criteria and work.execution_state != "done":
             work.acceptance_criteria = payload.acceptance_criteria
+            _mark_continuity_stale(work)
             _record(db, work, client, payload.thread_id, "criteria_added", now)
         elif thread_changed:
             _record(db, work, client, payload.thread_id, "thread_linked", now)
@@ -424,6 +491,8 @@ def claim(
     work.claim_thread_id = payload.thread_id
     work.lease_seconds = payload.lease_seconds
     work.lease_expires_at = lease_until(now, payload.lease_seconds)
+    if work.execution_state != "in_progress":
+        _clear_next_action(work)
     work.execution_state = "in_progress"
     work.blocker = None
     _add_thread(work, payload.thread_id)
@@ -441,10 +510,14 @@ def report(
 ) -> tuple[AgentTask, Task]:
     work, task = _versioned_work(db, client, task_id, payload)
     _require_claim(work, client, payload.thread_id, now)
+    blocker = payload.blocker if payload.state == "blocked" else None
+    if (work.execution_state, work.next_step, work.blocker) != (payload.state, payload.next_step, blocker):
+        _clear_next_action(work)
     work.execution_state = payload.state
     work.next_step = payload.next_step
-    work.blocker = payload.blocker if payload.state == "blocked" else None
+    work.blocker = blocker
     work.last_progress_at = now
+    _mark_continuity_stale(work)
     if payload.state == "in_progress":
         work.lease_expires_at = lease_until(now, work.lease_seconds)
     else:
@@ -467,23 +540,82 @@ def complete(
     return work, task
 
 
+def _apply_work_changes(
+    db: Session, work: AgentTask, task: Task, changes: dict, now: str,
+) -> None:
+    task_changes = {key: changes[key] for key in ("title", "scope", "priority_label", "notes") if key in changes}
+    if task_changes:
+        tasks.mark_trello_overrides(task, {"title", "scope", "priority_label"}.intersection(task_changes))
+        tasks.apply_task_update(db, task, task_changes, now=now)
+    for field in ("next_step", "acceptance_criteria"):
+        if field in changes:
+            setattr(work, field, changes[field])
+
+
 def edit(
     db: Session, client: AgentClient, task_id: str, payload: AgentEdit, now: str,
 ) -> tuple[AgentTask, Task]:
     work, task = _versioned_work(db, client, task_id, payload)
     _require_claim(work, client, payload.thread_id, now)
     changes = payload.model_dump(exclude_unset=True, exclude=set(AgentVersionedRequest.model_fields))
-    task_changes = {key: changes[key] for key in ("title", "scope", "priority_label", "notes") if key in changes}
-    if task_changes:
-        tasks.mark_trello_overrides(task, {"title", "scope", "priority_label"}.intersection(task_changes))
-        tasks.apply_task_update(db, task, task_changes, now=now)
-    for field in ("next_step", "acceptance_criteria", "execution_state"):
-        if field in changes:
-            setattr(work, field, changes[field])
+    action_changed = any(
+        field in changes and changes[field] != getattr(work, field) for field in ("next_step", "execution_state")
+    )
+    if action_changed:
+        _clear_next_action(work)
+    criteria_changed = changes.get("acceptance_criteria", work.acceptance_criteria) != work.acceptance_criteria
+    details_changed = any(
+        field in changes and changes[field] != getattr(task, field) for field in ("title", "scope", "priority_label")
+    )
+    notes_changed = "notes" in changes and (changes["notes"] or "") != tasks.task_notes(task)
+    if action_changed or criteria_changed or details_changed or notes_changed:
+        _mark_continuity_stale(work)
+    _apply_work_changes(db, work, task, changes, now)
     if "execution_state" in changes:
+        work.execution_state = changes["execution_state"]
         work.blocker = None
         release_lease(work)
     _record(db, work, client, payload.thread_id, "edited", now, summary=", ".join(sorted(changes)))
+    return work, task
+
+
+def update_work(
+    db: Session, client: AgentClient, task_id: str, payload: AgentUpdate, now: str,
+) -> tuple[AgentTask, Task]:
+    work, task = _versioned_work(db, client, task_id, payload)
+    _require_claim(work, client, payload.thread_id, now)
+    changes = payload.changes.model_dump(exclude_unset=True) if payload.changes is not None else {}
+    next_step = changes.get("next_step", work.next_step)
+    criteria = changes.get("acceptance_criteria", work.acceptance_criteria)
+    if payload.state in {"ready", "needs_review", "in_progress", "done"} and not criteria:
+        raise HTTPException(422, "Acceptance criteria are required for this state.")
+    if payload.state in {"ready", "needs_review", "in_progress"} and not next_step:
+        raise HTTPException(422, "A next step is required for this state.")
+    if payload.state == "done" and next_step is not None:
+        raise HTTPException(422, "Clear the next step when completing work.")
+
+    _apply_work_changes(db, work, task, changes, now)
+    work.execution_state = payload.state
+    work.blocker = payload.blocker if payload.state == "blocked" else None
+    work.last_progress_at = now
+    if payload.state == "done":
+        mark_external_completion(work)
+        tasks.mark_task_completed(db, task, now=now)
+    elif payload.state == "in_progress":
+        work.lease_expires_at = lease_until(now, work.lease_seconds)
+    else:
+        release_lease(work)
+    work.next_action_owner = payload.next_action_owner
+    work.waiting_for = payload.waiting_for
+    work.continuity = payload.continuity.model_dump()
+    work.continuity_stale = False
+    work.continuity_updated_at = now
+    work.continuity_thread_id = payload.thread_id
+    _record(
+        db, work, client, payload.thread_id, "updated", now,
+        summary=payload.summary, evidence=payload.evidence, coherence_note=payload.coherence_note,
+    )
+    work.continuity_revision = work.revision
     return work, task
 
 
@@ -524,7 +656,9 @@ def discard(
     _require_claim(work, client, payload.thread_id, now)
     tasks.mark_task_deleted(db, task, now=now)
     work.execution_state = "cancelled"
+    _mark_continuity_stale(work)
     work.blocker = None
+    _clear_next_action(work)
     release_lease(work)
     _record(db, work, client, payload.thread_id, "discarded", now, summary=payload.reason)
     return work, task

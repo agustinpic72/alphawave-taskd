@@ -582,3 +582,311 @@ def test_transfer_rejects_conflicts_without_changing_either_task(agent_setup, db
     assert moved["project_key"] == "project-beta"
     assert moved["work_key"] == "different"
     assert db_session.scalar(select(func.count(Task.id))) == 2
+
+
+def continuity_update(agent_setup, item, *, token="alpha", **changes):
+    body = {
+        "state": "ready", "summary": "Corrected the inventory reconciliation",
+        "coherence_note": "The title, next step and criteria now use the verified stock discrepancy.",
+        "continuity": {
+            "summary": "The fixture count shows a shortage of 17 units after a duplicate entry was removed.",
+            "decisions": ["Use the recount as the source of truth."],
+            "references": ["Fixture count sheet v2"],
+            "open_questions": ["When will the replacement shipment arrive?"],
+        },
+        "next_action_owner": "user", "evidence": ["Fixture recount verified"],
+    }
+    return mutate(agent_setup, item, "update", token=token, **(body | changes))
+
+
+def test_coherent_update_is_atomic_and_idempotent(agent_setup, db_session):
+    created = upsert(agent_setup, acceptance_criteria=[]).json()
+    assert created["coherence_warnings"] == ["missing_acceptance_criteria", "missing_continuity"]
+    claimed = mutate(agent_setup, created, "claim").json()
+    task_id = created["task"]["id"]
+    details = {
+        "title": "Reconcile a shortage of 17 units", "scope": "Work", "priority_label": "high",
+        "notes": "The fixture recount removed a duplicate entry.",
+        "next_step": "Check the shipment record for the 17 units",
+        "acceptance_criteria": ["The stock register reflects the verified discrepancy of 17 units"],
+    }
+
+    assert continuity_update(agent_setup, claimed, changes=details | {"next_step": None}).status_code == 422
+    assert continuity_update(agent_setup, claimed, changes=details | {"acceptance_criteria": []}).status_code == 422
+    assert continuity_update(agent_setup, claimed, token="beta", changes=details).status_code == 409
+    assert continuity_update(agent_setup, claimed, thread_id="another-chat", changes=details).status_code == 409
+    assert continuity_update(agent_setup, created, changes=details).status_code == 409
+    assert continuity_update(agent_setup, claimed, token="other", changes=details).status_code == 404
+    assert continuity_update(agent_setup, claimed, token="restricted", changes=details).status_code == 404
+    assert agent_setup.get(f"{API}/{task_id}", headers=headers()).json() == claimed
+
+    response = continuity_update(agent_setup, claimed, changes=details)
+    assert response.status_code == 200, response.text
+    updated = response.json()
+    assert updated["revision"] == claimed["revision"] + 1 == updated["continuity_revision"]
+    assert updated["last_progress_at"] == updated["continuity_updated_at"]
+    assert updated["continuity_thread_id"] == "chat-a"
+    assert updated["continuity"]["references"] == ["Fixture count sheet v2"]
+    assert updated["claim_client_id"] is None
+    assert updated["next_action_owner"] == "user"
+    assert updated["coherence_warnings"] == []
+    assert updated["task"]["title"] == details["title"]
+    assert updated["task"]["scope"] == details["scope"]
+    assert updated["task"]["priority_label"] == details["priority_label"]
+    assert json.loads(updated["task"]["metadata_json"])["notes"] == details["notes"]
+    assert updated["acceptance_criteria"] == details["acceptance_criteria"]
+    assert updated["next_step"] == details["next_step"]
+    assert updated["events"][0]["revision"] == updated["revision"]
+    assert updated["events"][0]["coherence_note"].startswith("The title")
+    assert continuity_update(agent_setup, claimed, changes=details).json() == updated
+    assert continuity_update(agent_setup, claimed, changes=details | {"notes": None}).status_code == 409
+    assert db_session.scalar(select(func.count(AgentEvent.id))) == 3
+    assert db_session.scalar(select(func.count(AgentOperation.request_id))) == 3
+
+
+@pytest.mark.parametrize("changes", [
+    {"state": "blocked"},
+    {"state": "ready", "next_action_owner": "none"},
+    {"state": "ready", "next_action_owner": "external"},
+    {"state": "in_progress", "next_action_owner": "external", "waiting_for": "Expected a reply"},
+    {"state": "done", "next_action_owner": "none", "evidence": [], "changes": {"next_step": None}},
+    {"state": "done", "next_action_owner": "none"},
+    {"state": "done", "next_action_owner": "user", "changes": {"next_step": None}},
+    {"state": "done", "next_action_owner": "none", "waiting_for": "Expected a reply", "changes": {"next_step": None}},
+    {"state": "done", "next_action_owner": "none", "blocker": "Waiting", "changes": {"next_step": None}},
+    {"coherence_note": "   "},
+    {"continuity": {"summary": "Incomplete snapshot"}},
+    {"changes": {"title": None}},
+    {"changes": {"execution_state": "ready"}},
+])
+def test_coherent_update_rejects_invalid_combinations(agent_setup, changes):
+    created = upsert(agent_setup).json()
+    claimed = mutate(agent_setup, created, "claim").json()
+    rejected = continuity_update(agent_setup, claimed, **changes)
+    assert rejected.status_code == 422, rejected.text
+    assert agent_setup.get(f"{API}/{created['task']['id']}", headers=headers()).json() == claimed
+
+
+def test_history_pages_beyond_task_preview_and_reads_completed_work(agent_setup):
+    item = upsert(agent_setup).json()
+    item = mutate(agent_setup, item, "claim").json()
+    for index in range(12):
+        response = continuity_update(agent_setup, item, request_id=f"update-{index}", state="in_progress")
+        assert response.status_code == 200, response.text
+        item = response.json()
+    done = continuity_update(
+        agent_setup, item, request_id="done", state="done", next_action_owner="none", changes={"next_step": None},
+    ).json()
+    assert done["execution_state"] == "done"
+    assert done["task"]["status"] == "completed"
+    assert done["claim_client_id"] is None
+    assert done["next_step"] is None
+    assert done["continuity_revision"] == 15
+    task_id = done["task"]["id"]
+    assert len(agent_setup.get(f"{API}/{task_id}", headers=headers()).json()["events"]) == 10
+    assert len(agent_setup.get(API, headers=headers()).json()["tasks"][0]["events"]) == 10
+
+    path = f"{API}/{task_id}/history"
+    for token, status in (("other", 404), ("restricted", 404), ("write", 403), ("read", 200)):
+        assert agent_setup.get(path, headers=headers(token)).status_code == status
+    for params in ({"limit": 0}, {"limit": 101}, {"before_revision": 0}):
+        assert agent_setup.get(path, headers=headers(), params=params).status_code == 422
+
+    revisions = []
+    before = None
+    while True:
+        params = {"limit": 4}
+        if before is not None:
+            params["before_revision"] = before
+        page = agent_setup.get(path, headers=headers(), params=params).json()
+        revisions.extend(event["revision"] for event in page["events"])
+        before = page["next_before_revision"]
+        if before is None:
+            break
+        assert before == revisions[-1]
+    assert revisions == list(range(15, 0, -1))
+    assert agent_setup.get(path, headers=headers(), params={"before_revision": 1}).json() == {
+        "events": [], "next_before_revision": None,
+    }
+
+
+def test_external_wait_leaves_planner_and_returns_via_legacy_report(agent_setup, db_session):
+    from app.services.planning import now_plan, propose_sort, today_plan
+
+    created = upsert(agent_setup, scope="Work").json()
+    task_id = created["task"]["id"]
+    claimed = mutate(agent_setup, created, "claim").json()
+    assert [item.task.id for item in now_plan(db_session, user_id="one").delegated] == [task_id]
+    reason = "The carrier has not posted the fixture shipping notice."
+    waiting = continuity_update(
+        agent_setup, claimed, state="needs_review", next_action_owner="external", waiting_for=reason,
+    ).json()
+    assert waiting["execution_state"] == "needs_review"
+    assert waiting["claim_client_id"] is None
+    now = now_plan(db_session, user_id="one")
+    assert not now.recommended and not now.afterwards and not now.delegated and not now.avoid
+    assert [(item.task.id, item.reason, item.next_action_owner) for item in now.waiting] == [(task_id, reason, "external")]
+    today = today_plan(db_session, user_id="one")
+    assert not today.recommendations
+    assert [(group.key, group.items[0].reason) for group in today.groups] == [("waiting", reason)]
+    assert not propose_sort(db_session, user_id="one").items
+
+    reclaimed = mutate(agent_setup, waiting, "claim", request_id="resume-claim").json()
+    assert reclaimed["continuity_stale"] is False
+    reported = mutate(
+        agent_setup, reclaimed, "report", state="ready", summary="Notice received", next_step="Read the notice",
+    ).json()
+    assert reported["next_action_owner"] is None and reported["waiting_for"] is None
+    assert reported["continuity"] == waiting["continuity"]
+    assert reported["continuity_revision"] == waiting["revision"]
+    assert reported["continuity_stale"] is True
+    assert reported["coherence_warnings"] == ["continuity_needs_review"]
+    assert not now_plan(db_session, user_id="one").waiting
+    assert [item.task.id for item in now_plan(db_session, user_id="one").recommended] == [task_id]
+    assert [item.task.id for item in today_plan(db_session, user_id="one").recommendations] == [task_id]
+    assert [item.task_id for item in propose_sort(db_session, user_id="one").items] == [task_id]
+
+
+def test_atomic_trello_update_keeps_manual_overrides_and_local_completion(agent_setup, db_session, monkeypatch):
+    configure_trello(monkeypatch)
+    trello = FakeTrelloClient()
+    assert asyncio.run(run_trello_sync(db_session, trello, user_id="one")).status == "ok"
+    local = db_session.scalar(select(Task).where(Task.source_id == "assigned-pending"))
+    adopted = upsert(agent_setup, task_id=local.id).json()
+    claimed = mutate(agent_setup, adopted, "claim").json()
+    done = continuity_update(
+        agent_setup, claimed, state="done", next_action_owner="none",
+        changes={"title": "Verified inventory", "scope": "Work", "priority_label": "high", "next_step": None},
+    ).json()
+    assert done["remote_status"] == "pending"
+    assert done["task"]["status"] == "completed"
+
+    remote = trello.cards["alpha-board"][0]
+    remote["name"] = "Changed remote title"
+    assert asyncio.run(run_trello_sync(db_session, trello, user_id="one")).status == "ok"
+    synced = agent_setup.get(f"{API}/{local.id}", headers=headers()).json()
+    for field in ("id", "source_type", "source_id", "source_url", "trello_board_id", "origin_label"):
+        assert synced["task"][field] == adopted["task"][field]
+    assert synced["task"]["title"] == "Verified inventory"
+    assert synced["task"]["scope"] == "Work"
+    assert synced["task"]["priority_label"] == "high"
+    assert json.loads(synced["task"]["metadata_json"])["manual_detail_overrides"] == [
+        "priority_label", "scope", "title",
+    ]
+    assert synced["task"]["trello_state"] == "pending"
+    assert synced["execution_state"] == "done"
+    assert synced["continuity"] == done["continuity"]
+
+
+def test_continuity_schema_migrates_existing_rows_and_request_replay(agent_setup, db_session, monkeypatch):
+    from sqlalchemy import inspect, text
+
+    from app.core import db
+
+    created = upsert(agent_setup).json()
+    request = db_session.get(AgentOperation, ("alpha", "new"))
+    request.response = {
+        key: value for key, value in request.response.items()
+        if key not in {
+            "continuity", "continuity_stale", "continuity_updated_at", "continuity_revision", "continuity_thread_id",
+            "next_action_owner", "waiting_for", "coherence_warnings", "events",
+        }
+    } | {"events": [
+        {key: value for key, value in event.items() if key not in {"revision", "coherence_note"}}
+        for event in created["events"]
+    ]}
+    db_session.commit()
+    engine = db_session.get_bind()
+    monkeypatch.setattr(db, "engine", engine)
+    monkeypatch.setattr(settings, "database_url", str(engine.url))
+    columns = {
+        "agent_tasks": (
+            "continuity", "continuity_stale", "continuity_updated_at", "continuity_revision", "continuity_thread_id",
+            "next_action_owner", "waiting_for",
+        ),
+        "agent_events": ("coherence_note",),
+    }
+    with engine.begin() as connection:
+        for table, names in columns.items():
+            for column in names:
+                connection.execute(text(f"ALTER TABLE {table} DROP COLUMN {column}"))
+    db.ensure_schema()
+    db.ensure_schema()
+
+    for table, names in columns.items():
+        assert set(names) <= {column["name"] for column in inspect(engine).get_columns(table)}
+    replay = upsert(agent_setup).json()
+    assert replay["task"] == created["task"]
+    assert replay["events"] == created["events"]
+    assert replay["revision"] == created["revision"]
+    assert replay["continuity"] is None
+    history = agent_setup.get(f"{API}/{created['task']['id']}/history", headers=headers()).json()
+    assert history["events"] == created["events"]
+
+
+def test_legacy_edit_marks_continuity_stale_until_unified_refresh(agent_setup):
+    created = upsert(agent_setup).json()
+    claimed = mutate(agent_setup, created, "claim").json()
+    running = continuity_update(agent_setup, claimed, state="in_progress", next_action_owner="agent").json()
+    linked = upsert(agent_setup, request_id="link", thread_id="another-chat").json()
+    assert linked["continuity_stale"] is False
+    unchanged = mutate(agent_setup, linked, "edit", title=linked["task"]["title"]).json()
+    assert unchanged["continuity_stale"] is False
+
+    edited = mutate(agent_setup, unchanged, "edit", request_id="legacy-retitle", title="Fixture discrepancy").json()
+    assert edited["continuity_stale"] is True
+    assert edited["coherence_warnings"] == ["continuity_needs_review"]
+    for field in ("continuity", "continuity_revision", "continuity_updated_at", "continuity_thread_id"):
+        assert edited[field] == running[field]
+
+    refreshed = continuity_update(agent_setup, edited, request_id="refresh-continuity").json()
+    assert refreshed["continuity_stale"] is False
+    assert refreshed["coherence_warnings"] == []
+    assert refreshed["continuity_revision"] == refreshed["revision"]
+
+
+def test_external_backlog_stays_deferred_and_snoozed_wait_stays_hidden(agent_setup, db_session):
+    from app.services.planning import now_plan
+
+    for key, state in (("future", "backlog"), ("snoozed", "ready")):
+        created = upsert(agent_setup, work_key=key, request_id=key, scope="Work").json()
+        claimed = mutate(agent_setup, created, "claim", request_id=f"claim-{key}").json()
+        waiting = continuity_update(
+            agent_setup, claimed, request_id=f"update-{key}", state=state, next_action_owner="external",
+            waiting_for="When the fixture shipment arrives",
+        ).json()
+        if key == "snoozed":
+            task = db_session.get(Task, waiting["task"]["id"])
+            task.snoozed_until = "2099-12-01T10:00:00+00:00"
+            db_session.commit()
+
+    now = now_plan(db_session, user_id="one")
+    assert now.deferred_count == 1
+    assert not now.recommended and not now.waiting and not now.delegated
+    assert [item.task.id for item in now.avoid] == [waiting["task"]["id"]]
+
+
+def test_coherent_update_rolls_back_after_changes_are_flushed(agent_setup, db_session, monkeypatch):
+    from fastapi import HTTPException
+
+    created = upsert(agent_setup).json()
+    claimed = mutate(agent_setup, created, "claim").json()
+    record = agent_work._record
+
+    def reject_after_flush(db, *args, **kwargs):
+        record(db, *args, **kwargs)
+        db.flush()
+        raise HTTPException(409, "Synthetic transaction failure")
+
+    changes = {"title": "New title", "next_step": None}
+    with monkeypatch.context() as patch:
+        patch.setattr(agent_work, "_record", reject_after_flush)
+        rejected = continuity_update(agent_setup, claimed, state="done", next_action_owner="none", changes=changes)
+    assert rejected.status_code == 409
+    assert agent_setup.get(f"{API}/{created['task']['id']}", headers=headers()).json() == claimed
+    assert db_session.scalar(select(func.count(AgentEvent.id))) == 2
+    assert db_session.get(AgentOperation, ("alpha", "update")) is None
+
+    retried = continuity_update(agent_setup, claimed, state="done", next_action_owner="none", changes=changes)
+    assert retried.status_code == 200
+    assert retried.json()["task"]["title"] == "New title"

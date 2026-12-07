@@ -1,6 +1,6 @@
 import { RefreshCw, Search } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { fetchAgentWork, type AgentExecutionState, type AgentWorkEvent, type AgentWorkItem } from "../api";
+import { fetchAgentWork, type AgentExecutionState, type AgentNextActionOwner, type AgentWorkEvent, type AgentWorkItem } from "../api";
 
 const refreshInterval = 30_000;
 
@@ -23,6 +23,18 @@ const stateLabels: Record<AgentExecutionState, string> = {
   cancelled: "Cancelada",
 };
 
+const ownerLabels: Record<AgentNextActionOwner, string> = {
+  user: "Usuario",
+  agent: "Agente",
+  external: "Tercero",
+  none: "Sin responsable",
+};
+
+const coherenceWarningLabels = new Map([
+  ["missing_acceptance_criteria", "Faltan criterios de aceptación."],
+  ["missing_next_step", "Falta el próximo paso."],
+]);
+
 const eventLabels: Record<string, string> = {
   adopted: "Tarea vinculada",
   claimed: "Reserva iniciada",
@@ -33,6 +45,7 @@ const eventLabels: Record<string, string> = {
   criteria_added: "Criterios agregados",
   thread_linked: "Hilo vinculado",
   transferred: "Proyecto cambiado",
+  updated: "Continuidad actualizada",
 };
 
 const dateFormat = new Intl.DateTimeFormat("es", {
@@ -55,7 +68,7 @@ function groupFor(item: AgentWorkItem, now: number): GroupId {
   if (item.execution_state === "done") return "done";
   if (item.execution_state === "blocked" || item.execution_state === "needs_review" || isStale(item, now)) return "attention";
   if (item.activity_state === "running" && leaseDeadline(item) > now) return "running";
-  if (item.execution_state === "in_progress") return "attention";
+  if (item.next_action_owner === "external" || item.execution_state === "in_progress") return "attention";
   return "next";
 }
 
@@ -73,20 +86,63 @@ function eventLabel(event: AgentWorkEvent) {
   return eventLabels[event.event_type] ?? stateLabels[event.state];
 }
 
+function ContinuityDetail({ item }: { item: AgentWorkItem }) {
+  const { continuity, continuity_updated_at, next_action_owner, waiting_for, coherence_warnings } = item;
+  const needsReview = item.continuity_stale || coherence_warnings?.includes("continuity_needs_review");
+  const warnings = coherence_warnings?.filter((warning) =>
+    warning !== "missing_continuity" && warning !== "continuity_needs_review");
+  const lists = [
+    { label: "Decisiones", entries: continuity?.decisions },
+    { label: "Referencias", entries: continuity?.references },
+    { label: "Preguntas abiertas", entries: continuity?.open_questions },
+  ];
+  return (
+    <div className="agent-work-continuity">
+      <h5>Contexto de continuidad</h5>
+      {continuity_updated_at ? <p className="agent-work-meta">Actualizado <WorkTime value={continuity_updated_at} /></p> : null}
+      {needsReview ? (
+        <p className="agent-work-note agent-work-continuity-warning">El contexto necesita revisión tras cambios posteriores.</p>
+      ) : null}
+      {continuity
+        ? <p className="agent-work-note">{continuity.summary}</p>
+        : <p className="agent-work-meta">Sin contexto de continuidad registrado</p>}
+      {next_action_owner ? (
+        <p className="agent-work-note"><strong>Responsable del próximo paso</strong> {ownerLabels[next_action_owner]}</p>
+      ) : null}
+      {waiting_for ? <p className="agent-work-note"><strong>Motivo de espera</strong> {waiting_for}</p> : null}
+      {lists.map(({ label, entries }) => entries?.length ? (
+        <div key={label}>
+          <h6>{label}</h6>
+          <ul>{entries.map((entry, index) => <li key={index}>{entry}</li>)}</ul>
+        </div>
+      ) : null)}
+      {warnings?.length ? (
+        <div>
+          <h6>Advertencias de coherencia</h6>
+          <ul>{warnings.map((warning, index) => <li key={index}>{coherenceWarningLabels.get(warning) ?? warning}</li>)}</ul>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function AgentWorkRow({ item, group, now }: { item: AgentWorkItem; group: GroupId; now: number }) {
   const events = item.events;
   const threadId = item.claim_thread_id
     ?? events.find((event) => event.summary || event.evidence.length)?.thread_id
     ?? (item.threads.length === 1 ? item.threads[0].thread_id : undefined);
-  const hasDetail = item.acceptance_criteria.length || events.length;
+  const hasDetail = item.continuity || item.next_action_owner || item.waiting_for ||
+    item.coherence_warnings?.length || item.acceptance_criteria.length || events.length;
   const stale = group === "attention" && isStale(item, now);
+  const waiting = group === "attention" && item.next_action_owner === "external" &&
+    item.execution_state !== "blocked" && item.execution_state !== "needs_review";
 
   return (
     <li className="agent-work-row">
       <div className="agent-work-row-heading">
         <h4>{item.task.title}</h4>
         <span className={`agent-work-state agent-work-state--${group}`}>
-          {stale ? "Reserva vencida" : group === "attention" && item.execution_state === "in_progress"
+          {stale ? "Reserva vencida" : waiting ? "En espera de un tercero" : group === "attention" && item.execution_state === "in_progress"
             ? "Actividad sin confirmar" : stateLabels[item.execution_state]}
         </span>
       </div>
@@ -102,7 +158,8 @@ function AgentWorkRow({ item, group, now }: { item: AgentWorkItem; group: GroupI
       ) : null}
       {hasDetail ? (
         <details className="agent-work-details">
-          <summary>Actividad y evidencias</summary>
+          <summary>Contexto, actividad y evidencias</summary>
+          <ContinuityDetail item={item} />
           {item.acceptance_criteria.length ? (
             <div>
               <h5>Criterios de aceptación</h5>
@@ -119,6 +176,7 @@ function AgentWorkRow({ item, group, now }: { item: AgentWorkItem; group: GroupI
                       <WorkTime value={event.created_at} /> · {eventLabel(event)} · <span title={event.thread_id}>{threadLabel(item, event.thread_id)}</span>
                     </p>
                     {event.summary ? <p>{event.summary}</p> : null}
+                    {event.coherence_note ? <p className="agent-work-note">{event.coherence_note}</p> : null}
                     {event.evidence.length ? <ul>{event.evidence.map((entry, index) => <li key={index}>{entry}</li>)}</ul> : null}
                   </li>
                 ))}
